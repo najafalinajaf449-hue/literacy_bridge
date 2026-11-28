@@ -14,6 +14,7 @@ from backend.gemini_service import (
     trip_tts_circuit_breaker,
     reset_tts_circuit_breaker,
     is_tts_model_exhausted,
+    normalize_audio_mime_type,
 )
 
 
@@ -587,6 +588,53 @@ def test_gemini_service_ai_studio_missing_api_key_raises_error():
         service._get_client()
     assert "GEMINI_API_KEY is not configured" in str(exc_info.value)
     assert "GOOGLE_GENAI_USE_VERTEXAI" in str(exc_info.value)
+
+
+def test_gemini_service_ai_studio_client_uses_api_key_only():
+    mock_client = MagicMock()
+    service = GeminiService(vertexai=False, api_key="test-api-key")
+    with patch("backend.gemini_service.genai.Client", return_value=mock_client) as client_factory:
+        assert service._get_client() is mock_client
+
+    client_factory.assert_called_once_with(api_key="test-api-key")
+    assert service.models[:2] == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+
+
+def test_short_audio_and_mime_normalization():
+    assert normalize_audio_mime_type("audio/webm;codecs=opus") == "audio/webm"
+    assert normalize_audio_mime_type("application/octet-stream", "recording.m4a") == "audio/mp4"
+    assert normalize_audio_mime_type("application/octet-stream") == "audio/webm"
+    assert normalize_audio_mime_type("", "recording.webm") == "audio/webm"
+
+    service = GeminiService(api_key="test-key")
+    service._generate_with_fallback = MagicMock(side_effect=AssertionError("Gemini should not be called"))
+    session_data = {
+        "fields": [{"field_key": "name", "required": True, "status": "pending"}],
+        "turns": [],
+    }
+    voice_result = service.process_voice_turn(
+        session_data=session_data,
+        audio_bytes=b"x" * 499,
+        audio_mime_type="application/octet-stream",
+        language="urdu",
+    )
+    discovery_result = service.discover_form(
+        audio_bytes=b"x" * 499,
+        audio_mime_type="application/octet-stream",
+        language="sindhi",
+    )
+    empty_audio_result = service.process_voice_turn(
+        session_data=session_data,
+        audio_bytes=b"",
+        language="urdu",
+    )
+
+    assert voice_result.needs_clarification is True
+    assert "لمبا بولیں" in voice_result.reply_native
+    assert discovery_result.action == "general_help"
+    assert "ذرو وڌيڪ وقت ڳالهايو" in discovery_result.reply
+    assert empty_audio_result.needs_clarification is True
+    service._generate_with_fallback.assert_not_called()
 
 
 def test_gemini_service_vertexai_voice_turn_uses_fast_model_and_zero_thinking():

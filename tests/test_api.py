@@ -405,6 +405,82 @@ def test_discover_form_endpoint_general_help(client: TestClient, mock_gemini: Ma
     assert "السلام علیکم" in data["reply"]
 
 
+def test_text_search_and_audio_discovery_mime_normalization(client: TestClient, mock_gemini: MagicMock):
+    discovery = FormDiscoveryResult(
+        action="general_help",
+        reply="آپ کو کون سا فارم درکار ہے؟",
+        reply_en="Which form do you need?",
+        user_transcript_native="مجھے فارم چاہیے",
+        user_transcript_en="I need a form",
+        form_data=None,
+    )
+    calls = []
+
+    async def record_discovery(**kwargs):
+        calls.append(kwargs)
+        return discovery
+
+    mock_gemini.adiscover_form = record_discovery
+
+    text_response = client.post(
+        "/api/discover-form",
+        data={"user_text": "مجھے فارم چاہیے", "language": "urdu"},
+    )
+    assert text_response.status_code == 200
+    assert text_response.json()["action"] == "general_help"
+    assert calls[0]["user_text"] == "مجھے فارم چاہیے"
+    assert calls[0]["audio_bytes"] is None
+
+    empty_audio_response = client.post(
+        "/api/discover-form",
+        data={"language": "urdu"},
+        files={"audio": ("empty.webm", b"", "application/octet-stream")},
+    )
+    assert empty_audio_response.status_code == 200
+    assert "لمبا بولیں" in empty_audio_response.json()["reply_native"]
+    assert len(calls) == 1
+
+    audio_response = client.post(
+        "/api/discover-form",
+        data={"language": "urdu"},
+        files={"audio": ("request.m4a", b"a" * 600, "application/octet-stream")},
+    )
+    assert audio_response.status_code == 200
+    assert calls[1]["audio_mime_type"] == "audio/mp4"
+    assert calls[1]["audio_bytes"] == b"a" * 600
+
+
+def test_short_voice_recording_returns_prompt_without_calling_gemini(
+    client: TestClient, mock_gemini: MagicMock
+):
+    session_response = client.post(
+        "/api/sample-document",
+        json={"sample_type": "bisp", "language": "urdu", "include_audio": False},
+    )
+    assert session_response.status_code == 200
+    session_id = session_response.json()["session_id"]
+
+    response = client.post(
+        "/api/voice-turn",
+        data={"session_id": session_id, "language": "urdu"},
+        files={"audio": ("short.webm", b"too short", "application/octet-stream")},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["needs_clarification"] is True
+    assert "لمبا بولیں" in data["reply_native"]
+    mock_gemini.process_voice_turn.assert_not_called()
+
+    empty_response = client.post(
+        "/api/voice-turn",
+        data={"session_id": session_id, "language": "urdu"},
+        files={"audio": ("empty.webm", b"", "application/octet-stream")},
+    )
+    assert empty_response.status_code == 200
+    assert empty_response.json()["needs_clarification"] is True
+    mock_gemini.process_voice_turn.assert_not_called()
+
+
 def test_analyze_document_decoupled_audio_and_sha256_caching(client: TestClient, mock_gemini: MagicMock):
     """Verify decoupled non-blocking audio response and SHA-256 document cache."""
     fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x02"
@@ -490,6 +566,8 @@ def test_frontend_audio_discovery_playback_and_highlight():
 
     # 2. sendHomeDiscovery calls speakText on reply
     assert "speakText(replyText" in app_js
+    assert 'homeTextSearchForm.addEventListener("submit"' in app_js
+    assert "sendHomeDiscovery({ userText: val })" in app_js
 
     # 3. Autoplay blocked or failure adds .highlight class
     assert "homeListenBtn.classList.add(\"highlight\")" in app_js

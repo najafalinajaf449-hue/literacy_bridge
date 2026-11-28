@@ -18,7 +18,13 @@ from pydantic import BaseModel
 
 from backend import database
 from backend.config import DB_PATH, FRONTEND_DIR, GEMINI_MODEL, GEMINI_TTS_MODELS
-from backend.gemini_service import DocumentAnalysisResult, GeminiService
+from backend.gemini_service import (
+    DocumentAnalysisResult,
+    GeminiService,
+    normalize_audio_mime_type,
+    short_audio_discovery_result,
+    short_audio_voice_turn_result,
+)
 from backend.samples import SAMPLE_DOCUMENTS, build_sample_session_data
 
 ALLOWED_DOCUMENT_MIME_PREFIXES = ("image/",)
@@ -220,35 +226,42 @@ async def discover_form(
 
     audio_bytes: bytes | None = None
     audio_mime: str | None = None
-    if audio is not None and audio.filename:
+    if audio is not None:
         raw_bytes = await audio.read()
         if len(raw_bytes) > MAX_FILE_BYTES:
             raise HTTPException(status_code=400, detail="Voice audio file too large (max 20MB).")
         audio_bytes = raw_bytes
-        audio_mime = audio.content_type or "audio/webm"
+        audio_mime = normalize_audio_mime_type(audio.content_type, audio.filename)
 
     clean_text = (user_text or "").strip()
-    if not audio_bytes and not clean_text:
+    short_audio = audio is not None and (not audio_bytes or len(audio_bytes) < 500)
+    if not audio and not clean_text:
         raise HTTPException(status_code=400, detail="Please provide spoken audio or text request.")
 
     # Call Gemini to discover or dynamically build form
-    try:
-        if hasattr(gemini, "adiscover_form"):
-            discovery = await gemini.adiscover_form(
-                user_text=clean_text or None,
-                audio_bytes=audio_bytes,
-                audio_mime_type=audio_mime,
-                language=clean_lang,
-            )
-        else:
-            discovery = gemini.discover_form(
-                user_text=clean_text or None,
-                audio_bytes=audio_bytes,
-                audio_mime_type=audio_mime,
-                language=clean_lang,
-            )
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to discover form: {exc}") from exc
+    if short_audio and not clean_text:
+        discovery = short_audio_discovery_result(clean_lang)
+    else:
+        if short_audio:
+            audio_bytes = None
+            audio_mime = None
+        try:
+            if hasattr(gemini, "adiscover_form"):
+                discovery = await gemini.adiscover_form(
+                    user_text=clean_text or None,
+                    audio_bytes=audio_bytes,
+                    audio_mime_type=audio_mime,
+                    language=clean_lang,
+                )
+            else:
+                discovery = gemini.discover_form(
+                    user_text=clean_text or None,
+                    audio_bytes=audio_bytes,
+                    audio_mime_type=audio_mime,
+                    language=clean_lang,
+                )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to discover form: {exc}") from exc
 
     # Determine intent action ('list_forms', 'open_form', or 'general_help')
     action = getattr(discovery, "action", "general_help")
@@ -554,49 +567,55 @@ async def voice_turn(
 
     audio_bytes: bytes | None = None
     audio_mime_type: str | None = None
+    audio_uploaded = audio is not None
     if audio is not None:
         audio_bytes = await audio.read()
         if audio_bytes:
-            audio_mime_type = (audio.content_type or "audio/webm").split(";")[0].strip().lower()
-        else:
-            audio_bytes = None
+            audio_mime_type = normalize_audio_mime_type(audio.content_type, audio.filename)
 
     cleaned_text = user_text.strip() if user_text else None
-    if not cleaned_text and not audio_bytes:
+    short_audio = audio_uploaded and (not audio_bytes or len(audio_bytes) < 500)
+    if not cleaned_text and not audio_uploaded:
         raise HTTPException(
             status_code=400,
             detail="Please provide spoken text or an audio recording.",
         )
 
-    try:
-        if hasattr(gemini, "aprocess_voice_turn") and not isinstance(gemini, MagicMock):
-            result = await gemini.aprocess_voice_turn(
-                session_data=session,
-                user_text=cleaned_text,
-                audio_bytes=audio_bytes,
-                audio_mime_type=audio_mime_type,
-                language=clean_lang,
-            )
-        elif asyncio.iscoroutinefunction(getattr(gemini, "aprocess_voice_turn", None)):
-            result = await gemini.aprocess_voice_turn(
-                session_data=session,
-                user_text=cleaned_text,
-                audio_bytes=audio_bytes,
-                audio_mime_type=audio_mime_type,
-                language=clean_lang,
-            )
-        else:
-            result = gemini.process_voice_turn(
-                session_data=session,
-                user_text=cleaned_text,
-                audio_bytes=audio_bytes,
-                audio_mime_type=audio_mime_type,
-                language=clean_lang,
-            )
-    except RuntimeError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Voice turn processing failed: {exc}") from exc
+    if short_audio and not cleaned_text:
+        result = short_audio_voice_turn_result(session, clean_lang)
+    else:
+        if short_audio:
+            audio_bytes = None
+            audio_mime_type = None
+        try:
+            if hasattr(gemini, "aprocess_voice_turn") and not isinstance(gemini, MagicMock):
+                result = await gemini.aprocess_voice_turn(
+                    session_data=session,
+                    user_text=cleaned_text,
+                    audio_bytes=audio_bytes,
+                    audio_mime_type=audio_mime_type,
+                    language=clean_lang,
+                )
+            elif asyncio.iscoroutinefunction(getattr(gemini, "aprocess_voice_turn", None)):
+                result = await gemini.aprocess_voice_turn(
+                    session_data=session,
+                    user_text=cleaned_text,
+                    audio_bytes=audio_bytes,
+                    audio_mime_type=audio_mime_type,
+                    language=clean_lang,
+                )
+            else:
+                result = gemini.process_voice_turn(
+                    session_data=session,
+                    user_text=cleaned_text,
+                    audio_bytes=audio_bytes,
+                    audio_mime_type=audio_mime_type,
+                    language=clean_lang,
+                )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Voice turn processing failed: {exc}") from exc
 
     updates_map = {item.field_key: item.value for item in result.field_updates}
 

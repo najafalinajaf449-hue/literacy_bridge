@@ -32,6 +32,66 @@ from backend.config import (
 
 logger = logging.getLogger(__name__)
 
+
+def normalize_audio_mime_type(mime_type: str | None, filename: str | None = None) -> str:
+    clean_mime = (mime_type or "").split(";")[0].strip().lower()
+    if clean_mime in ("application/octet-stream", ""):
+        suffix = os.path.splitext(filename or "")[1].lower()
+        return "audio/mp4" if suffix in (".mp4", ".m4a") else "audio/webm"
+    return clean_mime
+
+
+def _short_audio_replies(language: str) -> tuple[str, str]:
+    if (language or "urdu").strip().lower() == "sindhi":
+        return (
+            "Please hold the button a little longer and speak for a moment more.",
+            "مهرباني ڪري بٽڻ ٿورو وڌيڪ دٻائي رکو ۽ ذرو وڌيڪ وقت ڳالهايو.",
+        )
+    return (
+        "Please hold the button a little longer and speak for a moment more.",
+        "براہِ کرم بٹن کو تھوڑی دیر مزید دبائے رکھیں اور ذرا لمبا بولیں۔",
+    )
+
+
+def short_audio_voice_turn_result(
+    session_data: dict[str, Any], language: str
+) -> VoiceTurnResult:
+    reply_en, reply_native = _short_audio_replies(language)
+    next_field = next(
+        (
+            field.get("field_key")
+            for field in session_data.get("fields", [])
+            if field.get("required")
+            and field.get("status") != "confirmed"
+            and not field.get("confirmed_value")
+        ),
+        None,
+    )
+    return VoiceTurnResult(
+        user_transcript_en="",
+        user_transcript_native="",
+        needs_clarification=True,
+        field_updates=[],
+        reply_en=reply_en,
+        reply_native=reply_native,
+        next_field_key=next_field,
+        all_required_completed=False,
+    )
+
+
+def short_audio_discovery_result(language: str) -> FormDiscoveryResult:
+    reply_en, reply_native = _short_audio_replies(language)
+    return FormDiscoveryResult(
+        action="general_help",
+        reply=reply_native,
+        reply_en=reply_en,
+        reply_native=reply_native,
+        user_transcript_en="",
+        user_transcript_native="",
+        form_data=None,
+    )
+
+
 # In-memory audio cache: (language, text) -> (audio_bytes, mime_type)
 _IN_MEMORY_AUDIO_CACHE: dict[tuple[str, str], tuple[bytes, str]] = {}
 
@@ -1328,8 +1388,13 @@ class GeminiService:
                 f"('{active_target_field.get('label_native') or active_target_field.get('label_ur')}' / '{active_target_field.get('label_en')}')."
             )
 
-        if audio_bytes and audio_mime_type:
-            parts.append(types.Part.from_bytes(data=audio_bytes, mime_type=audio_mime_type))
+        if audio_bytes and len(audio_bytes) >= 500:
+            parts.append(
+                types.Part.from_bytes(
+                    data=audio_bytes,
+                    mime_type=normalize_audio_mime_type(audio_mime_type),
+                )
+            )
             parts.append(
                 f"Carefully listen to the user's audio above. Transcribe accurately in {lang_name} ({lang_script}) "
                 f"and English. If audio is unclear, noisy or incomplete, set needs_clarification = true."
@@ -1378,6 +1443,11 @@ class GeminiService:
         language: str = "urdu",
     ) -> VoiceTurnResult:
         """Process a spoken/text user turn, extract field values, and guide the next step."""
+        if audio_bytes is not None and len(audio_bytes) < 500:
+            if not user_text:
+                return short_audio_voice_turn_result(session_data, language)
+            audio_bytes = None
+            audio_mime_type = None
         contents, config, models = self._build_voice_turn_request(
             session_data=session_data,
             user_text=user_text,
@@ -1398,6 +1468,11 @@ class GeminiService:
         language: str = "urdu",
     ) -> VoiceTurnResult:
         """Asynchronously process a spoken/text user turn using client.aio."""
+        if audio_bytes is not None and len(audio_bytes) < 500:
+            if not user_text:
+                return short_audio_voice_turn_result(session_data, language)
+            audio_bytes = None
+            audio_mime_type = None
         contents, config, models = self._build_voice_turn_request(
             session_data=session_data,
             user_text=user_text,
@@ -1458,8 +1533,13 @@ class GeminiService:
         )
 
         parts: list[Any] = []
-        if audio_bytes and audio_mime_type:
-            parts.append(types.Part.from_bytes(data=audio_bytes, mime_type=audio_mime_type))
+        if audio_bytes and len(audio_bytes) >= 500:
+            parts.append(
+                types.Part.from_bytes(
+                    data=audio_bytes,
+                    mime_type=normalize_audio_mime_type(audio_mime_type),
+                )
+            )
             parts.append(
                 f"Listen carefully to the user's voice in {lang_name} ({lang_script}) or Urdu or English. "
                 f"Classify their intent ('list_forms', 'open_form', or 'general_help') and provide the appropriate response."
@@ -1505,6 +1585,11 @@ class GeminiService:
         language: str = "urdu",
     ) -> FormDiscoveryResult:
         """Discover a form prototype or generate a dynamic form from spoken audio or text."""
+        if audio_bytes is not None and len(audio_bytes) < 500:
+            if not user_text:
+                return short_audio_discovery_result(language)
+            audio_bytes = None
+            audio_mime_type = None
         contents, config, models = self._build_discover_form_request(
             user_text=user_text,
             audio_bytes=audio_bytes,
@@ -1523,6 +1608,11 @@ class GeminiService:
         language: str = "urdu",
     ) -> FormDiscoveryResult:
         """Asynchronously discover a form prototype or generate a dynamic form from spoken audio or text."""
+        if audio_bytes is not None and len(audio_bytes) < 500:
+            if not user_text:
+                return short_audio_discovery_result(language)
+            audio_bytes = None
+            audio_mime_type = None
         contents, config, models = self._build_discover_form_request(
             user_text=user_text,
             audio_bytes=audio_bytes,
