@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -12,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from backend.config import DB_PATH, is_path_writable, resolve_db_path
+from backend.config import DB_PATH, is_path_writable
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +26,10 @@ def _utc_now() -> str:
 
 
 def get_effective_db_path(db_path: Path | str | None = None) -> Path:
-    """Return effective database path, falling back to /tmp/app.db if candidate is read-only."""
+    """Use /tmp/app.db on Vercel or when the configured database path is read-only."""
+    if os.getenv("VERCEL"):
+        return Path("/tmp/app.db")
+
     if db_path is not None:
         target = Path(db_path)
         if str(target) == ":memory:":

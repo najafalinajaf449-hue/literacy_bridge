@@ -17,30 +17,30 @@ def setup_google_credentials(target_path: Path | str = "/tmp/gcp-key.json") -> P
     and set os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = "/tmp/gcp-key.json".
     Also extracts project_id into GOOGLE_CLOUD_PROJECT if not already configured.
     """
-    raw_creds = os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()
-    if not raw_creds:
+    raw_creds = os.getenv("GOOGLE_CREDENTIALS_JSON", "")
+    if not raw_creds.strip():
         existing = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
         return Path(existing) if existing else None
 
+    credential_content = raw_creds
+    trimmed_creds = raw_creds.strip()
     # Strip surrounding single or double quotes if present
-    if (raw_creds.startswith("'") and raw_creds.endswith("'")) or (
-        raw_creds.startswith('"') and raw_creds.endswith('"')
+    if (trimmed_creds.startswith("'") and trimmed_creds.endswith("'")) or (
+        trimmed_creds.startswith('"') and trimmed_creds.endswith('"')
     ):
-        raw_creds = raw_creds[1:-1].strip()
+        credential_content = trimmed_creds[1:-1].strip()
 
     parsed = None
     try:
-        parsed = json.loads(raw_creds)
+        parsed = json.loads(credential_content)
     except Exception as exc:
         logger.warning("Could not parse GOOGLE_CREDENTIALS_JSON as JSON: %s", exc)
 
     target = Path(target_path)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        content_to_write = (
-            json.dumps(parsed, indent=2) if isinstance(parsed, dict) else raw_creds
-        )
-        target.write_text(content_to_write, encoding="utf-8")
+        if not target.exists():
+            target.write_text(credential_content, encoding="utf-8")
         try:
             target.chmod(0o600)
         except OSError:

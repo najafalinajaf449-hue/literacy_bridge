@@ -1,7 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
-    "backend/main.py": {
+    "index.py": {
       "maxDuration": 60
     }
   }

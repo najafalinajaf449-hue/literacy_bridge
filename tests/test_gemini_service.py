@@ -779,6 +779,23 @@ def test_setup_google_credentials_quoted_json(monkeypatch, tmp_path):
     assert os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") == str(target_key_file)
 
 
+def test_setup_google_credentials_preserves_raw_content_and_skips_rewrite(
+    monkeypatch, tmp_path
+):
+    from backend.config import setup_google_credentials
+
+    raw_creds = ' \n{"type": "service_account", "project_id": "raw-project"}\n '
+    target_key_file = tmp_path / "gcp-raw-key.json"
+    monkeypatch.setenv("GOOGLE_CREDENTIALS_JSON", raw_creds)
+
+    assert setup_google_credentials(target_path=target_key_file) == target_key_file
+    assert target_key_file.read_text() == raw_creds
+
+    monkeypatch.setenv("GOOGLE_CREDENTIALS_JSON", '{"project_id": "new-project"}')
+    assert setup_google_credentials(target_path=target_key_file) == target_key_file
+    assert target_key_file.read_text() == raw_creds
+
+
 def test_gemini_service_vertexai_with_credentials_json(monkeypatch, tmp_path):
     """Verify GeminiService with GOOGLE_CREDENTIALS_JSON writes key file and passes extracted project to Client."""
     import json
@@ -861,5 +878,22 @@ def test_sqlite_fallback_to_tmp_on_readonly_filesystem(monkeypatch, tmp_path):
     assert cached[1] == "audio/mpeg"
 
 
+def test_vercel_database_uses_tmp_path(monkeypatch, tmp_path):
+    from pathlib import Path
+    from backend import database
+    from backend.main import get_db_path
 
+    monkeypatch.setenv("VERCEL", "1")
+
+    assert database.get_effective_db_path(tmp_path / "app.db") == Path("/tmp/app.db")
+    assert get_db_path() == Path("/tmp/app.db")
+    database.init_db()
+    with database.get_connection() as conn:
+        tables = {
+            row["name"]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+    assert {"sessions", "tts_cache"} <= tables
 
