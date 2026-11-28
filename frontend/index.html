@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Voice Bridge — Bureaucracy &amp; Literacy Assistant (اردو &bull; سنڌي)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Amiri:wght@400;700&family=Inter:wght@400;500;600;700;800&family=Noto+Nastaliq+Urdu:wght@400;600;700&family=Noto+Sans+Arabic:wght@400;600;700;800&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/static/styles.css?v=2" />
+</head>
+<body data-language="urdu" class="hide-english">
+  <header class="app-header no-print">
+    <div class="brand">
+      <span class="brand-icon" aria-hidden="true">🎙️</span>
+      <div>
+        <h1>Voice Bridge</h1>
+        <p id="app-subtitle" class="subtitle" dir="rtl">
+          آواز کے ذریعے فارم اور کاغذات سمجھیں
+        </p>
+      </div>
+    </div>
+
+    <div class="header-controls">
+      <!-- Compact English Toggle -->
+      <button
+        type="button"
+        id="toggle-english-btn"
+        class="compact-toggle-btn"
+        aria-pressed="false"
+        title="Show or hide English translations"
+      >
+        <span class="toggle-icon">🌐</span>
+        <span id="english-toggle-label">English: Off</span>
+      </button>
+
+      <!-- Language Selector (Urdu / Sindhi) -->
+      <div class="lang-toggle" role="group" aria-label="Select Spoken & Written Language">
+        <button type="button" class="lang-btn active" data-lang="urdu" aria-pressed="true">
+          <span class="lang-native">اردو</span>
+          <span class="lang-sub">Urdu</span>
+        </button>
+        <button type="button" class="lang-btn" data-lang="sindhi" aria-pressed="false">
+          <span class="lang-native">سنڌي</span>
+          <span class="lang-sub">Sindhi</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- VIEW 1: HOME VIEW (Voice-First Discovery & Prototypes) -->
+    <section id="home-view" class="home-view" aria-label="Home Screen">
+      <!-- Centered Hero Card -->
+      <div class="card hero-card">
+        <div class="hero-header">
+          <h2 id="home-hero-title" class="hero-title native-heading" dir="rtl">
+            آپ کو کون سا سرکاری فارم چاہیے؟
+          </h2>
+          <p id="home-hero-subtitle-en" class="hero-subtitle-en english-text">
+            Ask for any official Pakistani form or service using your voice
+          </p>
+        </div>
+
+        <!-- Spoken Welcome Prompt Banner with Listen Button -->
+        <div class="hero-welcome-box">
+          <p id="home-welcome-prompt" class="welcome-prompt-text native-text" dir="rtl">
+            خوش آمدید! آپ کو کون سا سرکاری فارم چاہیے؟ مائیکروفون دبائیں اور کہیں، جیسے 'سندھ ڈومیسائل' یا 'بینظیر کفالت'۔
+          </p>
+          <p id="home-welcome-prompt-en" class="welcome-prompt-en english-text">
+            Welcome! What government form do you need? Tap the microphone and say e.g. "Sindh Domicile" or "BISP Kafalat".
+          </p>
+          <button
+            type="button"
+            id="home-listen-btn"
+            class="home-listen-btn"
+            aria-label="Listen to welcome instructions"
+          >
+            <span id="home-listen-icon">🔊</span>
+            <span id="home-listen-label">Listen / آواز سنیں</span>
+          </button>
+        </div>
+
+        <!-- Prominent Center Microphone Button (Active & Ready on load) -->
+        <div class="hero-mic-center">
+          <button
+            type="button"
+            id="home-mic-btn"
+            class="home-mic-button ready"
+            aria-label="Speak: Say what form you need"
+          >
+            <div class="mic-pulse-ring" aria-hidden="true"></div>
+            <span class="home-mic-icon" aria-hidden="true">🎤</span>
+            <span id="home-mic-status-label" class="home-mic-label">Tap to Speak / بولیں</span>
+          </button>
+          <p id="home-mic-hint" class="home-mic-hint" dir="rtl">
+            مائیکروفون دبائیں اور درکار فارم کا نام بولیں (اردو / سنڌي / English)
+          </p>
+
+          <!-- Home Live Transcription / Discovery Status -->
+          <div id="home-discovery-status" class="home-discovery-status" hidden aria-live="polite">
+            <div class="status-spinner" id="home-status-spinner" hidden></div>
+            <p id="home-discovery-text" class="home-discovery-text"></p>
+          </div>
+
+          <!-- Quick Text Fallback Input for Form Discovery -->
+          <form id="home-text-search-form" class="home-text-search-form" autocomplete="off">
+            <input
+              id="home-text-input"
+              type="text"
+              placeholder="یا فارم کا نام یہاں لکھیں (جیسے ڈومیسائل، ب فارم، بینظیر)..."
+              aria-label="Type form name"
+            />
+            <button type="submit" id="home-text-submit-btn" class="home-search-btn">
+              تلاش کریں / Search
+            </button>
+          </form>
+        </div>
+      </div>
+
+      <!-- 2x2 Form Prototypes Section -->
+      <div class="prototypes-section">
+        <div class="section-title-row">
+          <h3 id="prototypes-heading" class="prototypes-heading native-heading" dir="rtl">
+            سرکاری فارم پروٹو ٹائپس (فوری انتخاب)
+          </h3>
+          <span class="prototypes-sub-en english-text">Built-in Official Form Prototypes</span>
+        </div>
+
+        <div id="prototypes-grid" class="prototypes-grid">
+          <!-- 1: Sindh Domicile & PRC (Form-P) -->
+          <div class="prototype-card" role="button" tabindex="0" data-prototype="domicile">
+            <div class="prototype-card-header">
+              <span class="proto-icon" aria-hidden="true">🏛️</span>
+              <span class="proto-fee-badge badge-challan" id="proto-fee-domicile">سرکاری فیس: 200 روپے چالان</span>
+            </div>
+            <h4 class="proto-title" id="proto-title-domicile" dir="rtl">سندھ ڈومیسائل اور پی آر سی (فارم پی)</h4>
+            <p class="proto-title-en english-text">Sindh Domicile &amp; PRC (Form-P)</p>
+            <span class="proto-agency" id="proto-agency-domicile">ڈسٹرکٹ ایڈمنسٹریشن / ڈی سی آفس</span>
+            <p class="proto-desc" id="proto-desc-domicile" dir="rtl">تعلیمی داخلوں اور سرکاری نوکریوں کے لیے لازمی سرٹیفکیٹ۔</p>
+            <button type="button" class="proto-select-btn" data-prototype="domicile">
+              شروع کریں / Start →
+            </button>
+          </div>
+
+          <!-- 2: BISP Kafalat / 8171 Registration -->
+          <div class="prototype-card" role="button" tabindex="0" data-prototype="bisp">
+            <div class="prototype-card-header">
+              <span class="proto-icon" aria-hidden="true">📜</span>
+              <span class="proto-fee-badge badge-free" id="proto-fee-bisp">سرکاری فیس: مفت (0 روپے)</span>
+            </div>
+            <h4 class="proto-title" id="proto-title-bisp" dir="rtl">بینظیر کفالت پروگرام / 8171 رجسٹریشن</h4>
+            <p class="proto-title-en english-text">BISP Kafalat / 8171 Registration</p>
+            <span class="proto-agency" id="proto-agency-bisp">بینظیر انکم سپورٹ پروگرام (مفت سروس)</span>
+            <p class="proto-desc" id="proto-desc-bisp" dir="rtl">مستحق خاندانوں کے لیے سہ ماہی مالی امداد اور کفالت وظیفہ۔</p>
+            <button type="button" class="proto-select-btn" data-prototype="bisp">
+              شروع کریں / Start →
+            </button>
+          </div>
+
+          <!-- 3: Sehat Sahulat / Hospital Health Card -->
+          <div class="prototype-card" role="button" tabindex="0" data-prototype="sehat">
+            <div class="prototype-card-header">
+              <span class="proto-icon" aria-hidden="true">🏥</span>
+              <span class="proto-fee-badge badge-free" id="proto-fee-sehat">سرکاری فیس: مفت (0 روپے)</span>
+            </div>
+            <h4 class="proto-title" id="proto-title-sehat" dir="rtl">صحت سہولت کارڈ / ہسپتال علاج</h4>
+            <p class="proto-title-en english-text">Sehat Sahulat / Hospital Health Card</p>
+            <span class="proto-agency" id="proto-agency-sehat">صحت کارڈ پروگرام (مفت طبی علاج)</span>
+            <p class="proto-desc" id="proto-desc-sehat" dir="rtl">سرکاری اور نامزد نجی ہسپتالوں میں 10 لاکھ روپے تک مفت علاج۔</p>
+            <button type="button" class="proto-select-btn" data-prototype="sehat">
+              شروع کریں / Start →
+            </button>
+          </div>
+
+          <!-- 4: Sindh Agricultural / Flood Relief Subsidy -->
+          <div class="prototype-card" role="button" tabindex="0" data-prototype="flood_relief">
+            <div class="prototype-card-header">
+              <span class="proto-icon" aria-hidden="true">🌾</span>
+              <span class="proto-fee-badge badge-free" id="proto-fee-flood_relief">سرکاری فیس: مفت (0 روپے)</span>
+            </div>
+            <h4 class="proto-title" id="proto-title-flood_relief" dir="rtl">سندھ زرعی و سیلاب ریلیف سبسڈی</h4>
+            <p class="proto-title-en english-text">Sindh Agricultural / Flood Relief Subsidy</p>
+            <span class="proto-agency" id="proto-agency-flood_relief">محکمہ ریونیو و ڈیزاسٹر مینجمنٹ</span>
+            <p class="proto-desc" id="proto-desc-flood_relief" dir="rtl">سیلاب سے متاثرہ کاشتکاروں کے لیے بیج، کھاد اور مالی معاوضہ۔</p>
+            <button type="button" class="proto-select-btn" data-prototype="flood_relief">
+              شروع کریں / Start →
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Compact Scan / Upload Paper Form Card -->
+      <div class="card compact-upload-bar no-print">
+        <div class="compact-upload-info">
+          <span class="compact-upload-icon">📄</span>
+          <div>
+            <h4 id="compact-upload-title" class="compact-upload-title native-heading" dir="rtl">
+              کاغذی فارم اسکین یا اپ لوڈ کریں
+            </h4>
+            <p id="compact-upload-subtitle-en" class="compact-upload-subtitle-en english-text">
+              Have a paper document or notice? Snap a photo or upload PDF
+            </p>
+          </div>
+        </div>
+        <div class="compact-upload-actions">
+          <label class="action-btn-sm primary-btn" for="camera-input">
+            <span>📷</span>
+            <span id="camera-btn-label">Take Photo / تصویر لیں</span>
+          </label>
+          <input id="camera-input" type="file" accept="image/*" capture="environment" class="sr-only" />
+
+          <label class="action-btn-sm secondary-btn" for="file-input">
+            <span>📁</span>
+            <span id="file-btn-label">Upload File / فائل چنیں</span>
+          </label>
+          <input id="file-input" type="file" accept="image/*,application/pdf" class="sr-only" />
+        </div>
+        <div id="upload-status" class="status-banner" role="status" aria-live="polite" hidden></div>
+      </div>
+    </section>
+
+    <!-- VIEW 2: STREAMLINED ACTIVE FORM VIEW -->
+    <section id="active-form-view" class="active-form-view" hidden aria-label="Active Form Workspace">
+      <!-- Active Workspace Top Bar -->
+      <div class="card active-form-header-card">
+        <div class="active-header-top">
+          <button type="button" id="back-to-home-btn" class="back-home-btn" aria-label="Back to home screen">
+            ← <span id="back-btn-label">واپس ہوم اسکرین / Home</span>
+          </button>
+          <div class="active-badges-row">
+            <span id="active-fee-badge" class="fee-anti-fraud-badge">
+              🛡️ <span id="active-fee-text">سرکاری فیس: مفت (0 روپے)</span>
+            </span>
+            <span id="active-doc-type-badge" class="badge" hidden></span>
+          </div>
+        </div>
+
+        <div class="active-title-row">
+          <h2 id="active-form-title" class="active-form-title native-heading" dir="rtl">دستاویز کا نام</h2>
+          <p id="active-form-title-en" class="active-form-title-en english-text"></p>
+        </div>
+
+        <!-- Step Progress Indicator -->
+        <div class="active-progress-container">
+          <div class="progress-info-row">
+            <span id="progress-text-label" class="progress-text-label" dir="rtl">
+              پیش رفت: <strong id="progress-step-indicator">خانہ 1 از 5</strong> (<strong id="progress-percent">20%</strong> مکمل)
+            </span>
+            <span id="progress-counts" class="progress-counts-pill">0 / 0</span>
+          </div>
+          <div class="progress-track" role="progressbar" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100">
+            <div id="progress-bar-fill" class="progress-bar-fill" style="width: 0%"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Spoken Question Card (Large Typography + Listen Button) -->
+      <div class="card active-question-card">
+        <div class="question-header-row">
+          <div class="question-meta">
+            <span class="question-icon">🗣️</span>
+            <span id="question-header-label" class="question-header-label">موجودہ سوال / Current Question:</span>
+          </div>
+          <button
+            type="button"
+            id="voice-toggle-btn"
+            class="voice-toggle-btn"
+            aria-label="Toggle voice output"
+          >
+            <span id="voice-btn-icon" class="voice-btn-icon">🔊</span>
+            <span id="voice-btn-label" class="voice-btn-label">Listen Voice</span>
+            <span id="sound-wave-anim" class="sound-wave" hidden>
+              <span></span><span></span><span></span><span></span>
+            </span>
+          </button>
+        </div>
+
+        <!-- Current Spoken Question Bubble in Large Nastaliq/Naskh -->
+        <div id="assistant-bubble" class="assistant-bubble" aria-live="polite">
+          <p id="assistant-bubble-native" class="large-native-question" dir="rtl"></p>
+          <p id="assistant-bubble-en" class="english-text bubble-en-text"></p>
+        </div>
+
+        <!-- Live Transcribed User Speech & Clarification Indicator -->
+        <div id="user-transcript-card" class="user-transcript-card" hidden aria-live="polite">
+          <div class="transcript-meta">
+            <div class="transcript-meta-left">
+              <span class="transcript-icon" aria-hidden="true">🎙️</span>
+              <span id="transcript-header-label" class="transcript-header-label">آپ نے کہا / What was heard:</span>
+            </div>
+            <span id="clarification-badge" class="clarification-badge" hidden>
+              ⚠️ <span id="clarification-badge-text">Unclear / آواز صاف نہیں تھی</span>
+            </span>
+          </div>
+          <p id="user-transcript-native" class="transcript-native-text" dir="rtl"></p>
+          <p id="user-transcript-en" class="transcript-en-text english-text"></p>
+        </div>
+
+        <!-- Persistent Center/Bottom Microphone Button -->
+        <div class="mic-wrapper">
+          <button
+            type="button"
+            id="mic-btn"
+            class="mic-button"
+            aria-label="Tap to speak your answer in Urdu or Sindhi"
+          >
+            <div class="mic-pulse-ring" aria-hidden="true"></div>
+            <span class="mic-emoji" aria-hidden="true">🎤</span>
+            <span id="mic-label" class="mic-label">Tap to Speak / جواب بولیں</span>
+          </button>
+          <p id="mic-hint" class="mic-hint" dir="rtl">
+            مائیکروفون دبائیں اور صاف آواز میں جواب دیں
+          </p>
+        </div>
+
+        <!-- Compact Text Fallback for Noisy Environments -->
+        <form id="text-fallback-form" class="text-fallback" autocomplete="off">
+          <label for="text-input" class="sr-only">Type your answer</label>
+          <input
+            id="text-input"
+            type="text"
+            placeholder="یا یہاں لکھ کر جواب دیں (اردو / سنڌي / English)..."
+          />
+          <button type="submit" id="send-text-btn" class="send-btn">
+            Send / بھیجیں
+          </button>
+        </form>
+      </div>
+
+      <!-- Collapsible Filled Fields & Document Rules -->
+      <div class="card active-details-card">
+        <!-- Collapsible Filled Form Fields (Tap to edit) -->
+        <details id="fields-details" class="fields-collapsible" open>
+          <summary class="details-summary">
+            <span class="summary-left">
+              <span class="summary-icon">📝</span>
+              <span id="fields-heading" class="fields-heading">فارم کے خانے اور معلومات (درست کرنے کے لیے دبائیں)</span>
+              <span id="fields-confirmed-count" class="count-badge">0 / 0</span>
+            </span>
+            <span class="collapse-chevron" aria-hidden="true">▾</span>
+          </summary>
+          <ul id="fields-list" class="fields-list"></ul>
+        </details>
+
+        <!-- Collapsible Key Rules & Anti-Fraud Instructions -->
+        <details id="rules-details" class="rules-collapsible">
+          <summary class="details-summary">
+            <span class="summary-left">
+              <span class="summary-icon">⚠️</span>
+              <span id="rules-summary-title" class="rules-summary-title">اہم ہدایات، فیس اور آخری تاریخیں</span>
+              <span id="rules-count-badge" class="count-badge">0</span>
+            </span>
+            <span class="collapse-chevron" aria-hidden="true">▾</span>
+          </summary>
+          <ul id="rules-list" class="rules-list"></ul>
+        </details>
+      </div>
+
+      <!-- Export Filled Form Container (Banner + Printable Sheet) -->
+      <div id="updated-form-container" class="updated-form-container" hidden>
+        <div class="export-banner no-print">
+          <div class="export-banner-info">
+            <h4 id="export-heading" class="export-heading" dir="rtl">فارم مکمل ہو گیا! مسودہ برآمد کریں</h4>
+            <p id="export-subheading" class="export-subheading">
+              All fields are completed. Copy formatted text or print / save as PDF.
+            </p>
+          </div>
+          <div class="export-buttons">
+            <button type="button" id="copy-form-btn" class="action-btn-sm secondary-btn">
+              📋 <span id="copy-btn-label">Copy Form / فارم کاپی کریں</span>
+            </button>
+            <button type="button" id="print-form-btn" class="action-btn-sm primary-btn">
+              🖨️ <span id="print-btn-label">Print / Save PDF / پرنٹ کریں</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="copy-feedback-toast" class="copy-feedback-toast" hidden role="status">
+          ✅ Form copied to clipboard! / فارم کاپی ہو گیا!
+        </div>
+
+        <!-- Printable / Official Styled Document Sheet -->
+        <article id="official-form-sheet" class="official-form-sheet">
+          <div class="sheet-header">
+            <div class="sheet-title-col">
+              <span class="official-watermark">ASSISTED DRAFT / تصدیق شدہ مسودہ</span>
+              <h3 id="sheet-doc-title" class="sheet-doc-title">Document Title</h3>
+              <p id="sheet-meta-info" class="sheet-meta-info">Voice-Guided Bureaucracy Assistant</p>
+            </div>
+            <div class="sheet-stamp-box">
+              <span class="stamp-title">LITERACY BRIDGE</span>
+              <span class="stamp-status" id="sheet-status-stamp">VERIFIED DRAFT</span>
+            </div>
+          </div>
+
+          <div id="sheet-fee-badge-container" class="sheet-fee-badge-container">
+            <span id="sheet-fee-badge" class="fee-anti-fraud-badge"></span>
+          </div>
+
+          <div id="sheet-summary-box" class="sheet-summary-box">
+            <p id="sheet-summary-native" class="native-text" dir="rtl"></p>
+            <p id="sheet-summary-en" class="english-text"></p>
+          </div>
+
+          <!-- Official Fields Table -->
+          <table class="official-table">
+            <thead>
+              <tr>
+                <th style="width: 8%;">#</th>
+                <th style="width: 42%;" id="th-field-name">Field / خانہ</th>
+                <th style="width: 50%;" id="th-filled-value">Filled Value / درج شدہ معلومات</th>
+              </tr>
+            </thead>
+            <tbody id="sheet-table-body"></tbody>
+          </table>
+
+          <!-- Official Guided Draft Disclaimer -->
+          <footer class="sheet-disclaimer">
+            <p id="sheet-disclaimer-native" class="native-text" dir="rtl">
+              نوٹ: یہ ایک تصدیق شدہ صوتی رہنمائی سے تیار کردہ مسودہ ہے۔ حتمی جمع کرانے کے لیے اصل سرکاری مہر، تصدیق یا دستخط درکار ہو سکتے ہیں۔
+            </p>
+            <p id="sheet-disclaimer-en" class="english-text sheet-disclaimer-en">
+              Notice: This is a verified voice-guided draft prepared for literacy assistance. Official submission may require original physical seals, verification, or signatures.
+            </p>
+          </footer>
+        </article>
+      </div>
+    </section>
+
+    <!-- Audio Player -->
+    <audio id="gemini-audio-player" preload="auto" playsinline></audio>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

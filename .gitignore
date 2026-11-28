@@ -1,0 +1,40 @@
+# Secrets & Environment Variables
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+service-account*.json
+gcp-key.json
+*-key.json
+
+# Python
+venv/
+.venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Node.js
+node_modules/
+npm-debug.log*
+.next/
+dist/
+build/
+
+# Local Database & User Uploads
+*.db
+*.sqlite
+*.sqlite3
+uploads/
+temp/
+*.wav
+*.mp3
+
+# IDE & OS Files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

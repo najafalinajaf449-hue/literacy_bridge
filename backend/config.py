@@ -1,0 +1,165 @@
+"""Application configuration loaded from environment variables."""
+
+import json
+import logging
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+
+
+def setup_google_credentials(target_path: Path | str = "/tmp/gcp-key.json") -> Path | None:
+    """If GOOGLE_CREDENTIALS_JSON is set in the environment, write it to /tmp/gcp-key.json
+    and set os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = "/tmp/gcp-key.json".
+    Also extracts project_id into GOOGLE_CLOUD_PROJECT if not already configured.
+    """
+    raw_creds = os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()
+    if not raw_creds:
+        existing = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
+        return Path(existing) if existing else None
+
+    # Strip surrounding single or double quotes if present
+    if (raw_creds.startswith("'") and raw_creds.endswith("'")) or (
+        raw_creds.startswith('"') and raw_creds.endswith('"')
+    ):
+        raw_creds = raw_creds[1:-1].strip()
+
+    parsed = None
+    try:
+        parsed = json.loads(raw_creds)
+    except Exception as exc:
+        logger.warning("Could not parse GOOGLE_CREDENTIALS_JSON as JSON: %s", exc)
+
+    target = Path(target_path)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        content_to_write = (
+            json.dumps(parsed, indent=2) if isinstance(parsed, dict) else raw_creds
+        )
+        target.write_text(content_to_write, encoding="utf-8")
+        try:
+            target.chmod(0o600)
+        except OSError:
+            pass
+        os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(target)
+        logger.info("Wrote Google service account credentials to %s", target)
+    except OSError as exc:
+        logger.error("Failed to write GOOGLE_CREDENTIALS_JSON to %s: %s", target, exc)
+        return None
+
+    if isinstance(parsed, dict):
+        proj_id = str(parsed.get("project_id", "")).strip()
+        if proj_id:
+            if not os.getenv("GOOGLE_CLOUD_PROJECT"):
+                os.environ["GOOGLE_CLOUD_PROJECT"] = proj_id
+            global GOOGLE_CLOUD_PROJECT
+            try:
+                GOOGLE_CLOUD_PROJECT = proj_id
+            except NameError:
+                pass
+
+    return target
+
+
+def is_path_writable(target: Path) -> bool:
+    """Test whether target path and its directory are writable."""
+    try:
+        if str(target) == ":memory:":
+            return True
+        if target.exists():
+            if not os.access(target, os.W_OK):
+                return False
+            # Directory must also be writable for SQLite journal/lock files
+            test_file = target.parent / f".write_test_{os.getpid()}_{id(target)}"
+            try:
+                with open(test_file, "a") as f:
+                    pass
+                test_file.unlink(missing_ok=True)
+                return True
+            except OSError:
+                return False
+        else:
+            parent = target.parent
+            parent.mkdir(parents=True, exist_ok=True)
+            test_file = parent / f".write_test_{os.getpid()}_{id(target)}"
+            with open(test_file, "a") as f:
+                pass
+            test_file.unlink(missing_ok=True)
+            return True
+    except OSError:
+        return False
+
+
+def resolve_db_path(candidate_path: Path | str | None = None) -> Path:
+    """Resolve database path, falling back to /tmp/app.db if target directory/filesystem is read-only."""
+    candidate = (
+        Path(candidate_path)
+        if candidate_path is not None
+        else Path(os.getenv("DB_PATH", str(BASE_DIR / "app.db")))
+    )
+    if is_path_writable(candidate):
+        return candidate
+    logger.warning(
+        "Target database path %s is not writable (read-only filesystem). Falling back to /tmp/app.db",
+        candidate,
+    )
+    return Path("/tmp/app.db")
+
+
+# Setup credentials from environment on import
+setup_google_credentials()
+
+GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
+
+# Google Cloud Vertex AI configuration
+GOOGLE_GENAI_USE_VERTEXAI: bool = os.getenv(
+    "GOOGLE_GENAI_USE_VERTEXAI", "false"
+).strip().lower() in ("true", "1", "yes")
+GOOGLE_CLOUD_PROJECT: str = os.getenv("GOOGLE_CLOUD_PROJECT", "").strip()
+_default_location = "global" if GOOGLE_GENAI_USE_VERTEXAI else "us-central1"
+GOOGLE_CLOUD_LOCATION: str = (
+    os.getenv("GOOGLE_CLOUD_LOCATION", _default_location).strip() or _default_location
+)
+
+# Primary multimodal model:
+# On Vertex AI, gemini-3.8-flash is primary; on AI Studio, default to gemini-3.5-flash-lite
+_default_primary = "gemini-3.8-flash" if GOOGLE_GENAI_USE_VERTEXAI else "gemini-3.5-flash-lite"
+GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "").strip() or _default_primary
+
+# Fallback chain across text/multimodal models if primary is overloaded or rate-limited
+_default_fallbacks = (
+    "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.5-flash,gemini-2.5-flash-lite"
+    if GOOGLE_GENAI_USE_VERTEXAI
+    else "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.5-flash,gemini-2.5-flash-lite"
+)
+_raw_fallbacks = os.getenv("GEMINI_FALLBACK_MODELS", _default_fallbacks)
+GEMINI_FALLBACK_MODELS: list[str] = list(
+    dict.fromkeys(m.strip() for m in _raw_fallbacks.split(",") if m.strip())
+)
+
+# Dedicated Gemini Native Audio/TTS models with automatic fallback
+# Primary is gemini-3.8-flash-tts on Vertex AI
+_default_tts = (
+    "gemini-3.8-flash-tts,gemini-3.8-flash-lite-tts,gemini-2.5-flash-tts"
+    if GOOGLE_GENAI_USE_VERTEXAI
+    else "gemini-3.8-flash-tts,gemini-3.8-flash-lite-tts,gemini-2.5-flash-tts"
+)
+_raw_tts = os.getenv("GEMINI_TTS_MODELS", _default_tts)
+GEMINI_TTS_MODELS: list[str] = list(
+    dict.fromkeys(m.strip() for m in _raw_tts.split(",") if m.strip())
+)
+
+# TTS provider control: on Vertex AI, native Gemini TTS is re-enabled (no 10 RPD Free Tier cap)
+_default_use_gemini_tts = "true" if GOOGLE_GENAI_USE_VERTEXAI else "false"
+USE_GEMINI_TTS: bool = os.getenv(
+    "USE_GEMINI_TTS", _default_use_gemini_tts
+).strip().lower() in ("true", "1", "yes")
+
+DEFAULT_LANGUAGE: str = os.getenv("DEFAULT_LANGUAGE", "urdu").strip().lower()
+
+DB_PATH: Path = resolve_db_path()
+FRONTEND_DIR: Path = BASE_DIR / "frontend"
