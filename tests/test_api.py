@@ -117,6 +117,22 @@ def test_health_check(client: TestClient):
     assert "urdu" in data["languages"]
 
 
+def test_database_uses_tmp_when_vercel_or_current_directory_is_read_only(monkeypatch, tmp_path):
+    from backend import database
+
+    monkeypatch.setenv("VERCEL", "1")
+    assert database.get_effective_db_path(tmp_path / "app.db") == Path("/tmp/app.db")
+
+    monkeypatch.delenv("VERCEL")
+    current_app_db = Path.cwd() / "app.db"
+    monkeypatch.setattr(
+        database,
+        "is_path_writable",
+        lambda target: Path(target) != current_app_db,
+    )
+    assert database.get_effective_db_path(tmp_path / "app.db") == Path("/tmp/app.db")
+
+
 def test_speak_endpoint(client: TestClient):
     resp = client.post(
         "/api/speak",
