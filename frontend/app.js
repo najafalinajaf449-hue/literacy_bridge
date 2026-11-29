@@ -530,19 +530,23 @@
     audioPlayer.addEventListener("ended", updateVoiceButtonLabel);
   }
 
-  async function safeJsonParse(response) {
+  async function safeReadJson(response) {
     if (!response) return null;
     try {
-      const contentType = (response.headers && response.headers.get("content-type")) || "";
-      if (contentType && !contentType.toLowerCase().includes("json")) {
+      const text = await response.text();
+      if (!text || !text.trim()) return null;
+      try {
+        return JSON.parse(text);
+      } catch (err) {
+        console.warn("Invalid JSON response:", text.slice(0, 200), err);
         return null;
       }
-      const rawText = await response.text();
-      return rawText && rawText.trim() ? JSON.parse(rawText) : null;
-    } catch (_err) {
+    } catch (readErr) {
+      console.warn("Failed to read response text:", readErr);
       return null;
     }
   }
+  const safeJsonParse = safeReadJson;
 
   async function speakText(text, lang) {
     const formId = arguments[2] !== undefined ? arguments[2] : null;
@@ -576,14 +580,18 @@
         signal: controller.signal,
       });
 
-      if (!resp.ok) {
-        throw new Error(`TTS /api/speak request failed with status ${resp.status}`);
-      }
-
-      const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+      const contentType = (resp.headers.get("content-type") || "").toLowerCase().trim();
       let data = null;
 
-      if (contentType.includes("audio/") || contentType.includes("octet-stream")) {
+      if (!resp.ok) {
+        console.warn(`TTS /api/speak request failed with status ${resp.status}`);
+        if (homeListenBtn) homeListenBtn.classList.add("highlight");
+        if (voiceToggleBtn) voiceToggleBtn.classList.add("highlight");
+        fallbackBrowserTTS(text, null);
+        return;
+      }
+
+      if (contentType.startsWith("audio/") || contentType.includes("octet-stream")) {
         const audioBlob = await resp.blob();
         if (controller.signal.aborted) return;
         if (currentSeq !== state.requestSeq || (currentForm !== null && currentForm !== state.currentFormId)) return;
@@ -593,7 +601,7 @@
         audioPlayer.play().catch((err) => console.warn("Audio blob playback blocked:", err));
         return;
       } else {
-        data = await safeJsonParse(resp);
+        data = await safeReadJson(resp);
       }
 
       if (controller.signal.aborted) return;
@@ -652,7 +660,9 @@
         const text = state.lastNativeText || (state.selectedLang === "sindhi"
           ? I18N.sindhi.welcomePrompt
           : I18N.urdu.welcomePrompt);
-        speakText(text, state.language || state.selectedLang);
+        speakText(text, state.language || state.selectedLang).catch((err) => {
+          console.warn("Error playing welcome prompt:", err);
+        });
       }
     });
   }
@@ -741,7 +751,9 @@
     if (audioBase64) {
       playNativeAudio(audioBase64, audioMime || "audio/wav");
     } else if (nativeText) {
-      speakText(nativeText, state.language || state.selectedLang, state.currentFormId);
+      speakText(nativeText, state.language || state.selectedLang, state.currentFormId).catch((err) => {
+        console.warn("Error speaking native text:", err);
+      });
     }
   }
 
@@ -806,9 +818,9 @@
         method: "POST",
         body: formData,
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.detail || "Failed to find requested form");
+      const data = await safeReadJson(resp);
+      if (!resp.ok || !data) {
+        throw new Error((data && data.detail) || "Failed to find requested form");
       }
 
       if (homeStatusSpinner) homeStatusSpinner.hidden = true;
@@ -844,7 +856,9 @@
         if (data.audio_base64) {
           playNativeAudio(data.audio_base64, data.audio_mime_type || "audio/wav");
         } else if (replyText) {
-          speakText(replyText, state.language || state.selectedLang, null, currentSeq);
+          speakText(replyText, state.language || state.selectedLang, null, currentSeq).catch((err) => {
+            console.warn("Error speaking discovery reply:", err);
+          });
         }
 
         // Stay on home screen with mic button ready for next voice command
@@ -890,7 +904,9 @@
         stream.getTracks().forEach((t) => t.stop());
         const blob = new Blob(state.homeAudioChunks, { type: "audio/webm" });
         stopHomeListeningUI();
-        sendHomeDiscovery({ audioBlob: blob });
+        sendHomeDiscovery({ audioBlob: blob }).catch((err) => {
+          console.warn("Home discovery audio error:", err);
+        });
       };
 
       state.homeMediaRecorder.start();
@@ -942,7 +958,9 @@
       const val = homeTextInput ? homeTextInput.value.trim() : "";
       if (!val) return;
       if (homeTextInput) homeTextInput.value = "";
-      sendHomeDiscovery({ userText: val });
+      sendHomeDiscovery({ userText: val }).catch((err) => {
+        console.warn("Home discovery text search error:", err);
+      });
     });
   }
 
@@ -969,9 +987,9 @@
         }),
       });
 
-      const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.detail || "Failed to load sample document");
+      const data = await safeReadJson(resp);
+      if (!resp.ok || !data) {
+        throw new Error((data && data.detail) || "Failed to load sample document");
       }
 
       if (state.currentFormId !== thisFormId) {
@@ -997,7 +1015,11 @@
       // Don't double trigger if select button clicked
       if (e.target.closest(".proto-select-btn")) return;
       const proto = card.dataset.prototype;
-      if (proto) loadSampleDocument(proto);
+      if (proto) {
+        loadSampleDocument(proto).catch((err) => {
+          console.warn("Error loading sample document:", err);
+        });
+      }
     });
   });
 
@@ -1006,7 +1028,11 @@
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       const proto = btn.dataset.prototype;
-      if (proto) loadSampleDocument(proto);
+      if (proto) {
+        loadSampleDocument(proto).catch((err) => {
+          console.warn("Error loading sample document:", err);
+        });
+      }
     });
   });
 
@@ -1084,9 +1110,9 @@
         method: "POST",
         body: formData,
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.detail || "Failed to analyze document");
+      const data = await safeReadJson(resp);
+      if (!resp.ok || !data) {
+        throw new Error((data && data.detail) || "Failed to analyze document");
       }
 
       if (state.currentFormId !== thisUploadId) {
@@ -1106,10 +1132,22 @@
   }
 
   if (cameraInput) {
-    cameraInput.addEventListener("change", (e) => handleFileUpload(e.target.files[0]));
+    cameraInput.addEventListener("change", (e) => {
+      if (e.target.files && e.target.files[0]) {
+        handleFileUpload(e.target.files[0]).catch((err) => {
+          console.warn("Camera upload error:", err);
+        });
+      }
+    });
   }
   if (fileInput) {
-    fileInput.addEventListener("change", (e) => handleFileUpload(e.target.files[0]));
+    fileInput.addEventListener("change", (e) => {
+      if (e.target.files && e.target.files[0]) {
+        handleFileUpload(e.target.files[0]).catch((err) => {
+          console.warn("File upload error:", err);
+        });
+      }
+    });
   }
 
   // 7. Active Workspace: Render Session & Progress
@@ -1306,11 +1344,13 @@
           renderFieldsList(state.currentSessionData.fields);
         });
 
-        editForm.addEventListener("submit", async (e) => {
-          e.preventDefault();
-          const newVal = input.value.trim();
-          await saveFieldManualUpdate(field.field_key, newVal);
-        });
+          editForm.addEventListener("submit", (e) => {
+            e.preventDefault();
+            const newVal = input.value.trim();
+            saveFieldManualUpdate(field.field_key, newVal).catch((err) => {
+              console.warn("Field manual update error:", err);
+            });
+          });
 
         editForm.append(input, saveBtn, cancelBtn);
         valRow.appendChild(editForm);
@@ -1346,10 +1386,10 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ confirmed_value: value }),
       });
-      if (!resp.ok) {
-        throw new Error("Failed to update field.");
+      const updatedSession = await safeReadJson(resp);
+      if (!resp.ok || !updatedSession) {
+        throw new Error((updatedSession && updatedSession.detail) || "Failed to update field.");
       }
-      const updatedSession = await resp.json();
       state.editingFieldKey = null;
       renderSession(updatedSession);
     } catch (err) {
@@ -1438,9 +1478,9 @@
         method: "POST",
         body: formData,
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.detail || "Voice turn failed");
+      const data = await safeReadJson(resp);
+      if (!resp.ok || !data) {
+        throw new Error((data && data.detail) || "Voice turn failed");
       }
 
       if (thisFormId && state.currentFormId !== thisFormId) {
@@ -1505,7 +1545,9 @@
         stream.getTracks().forEach((t) => t.stop());
         const blob = new Blob(state.audioChunks, { type: "audio/webm" });
         stopListeningUI();
-        sendVoiceTurn({ audioBlob: blob });
+        sendVoiceTurn({ audioBlob: blob }).catch((err) => {
+          console.warn("Voice turn audio error:", err);
+        });
       };
       state.mediaRecorder.start();
       state.isListening = true;
@@ -1556,7 +1598,9 @@
       recognition.onresult = (event) => {
         const transcript = event.results[0][0].transcript;
         stopListeningUI();
-        sendVoiceTurn({ userText: transcript });
+        sendVoiceTurn({ userText: transcript }).catch((err) => {
+          console.warn("Voice turn transcript error:", err);
+        });
       };
 
       recognition.onerror = () => {
@@ -1580,7 +1624,9 @@
       const val = textInput ? textInput.value.trim() : "";
       if (!val || !state.sessionId) return;
       if (textInput) textInput.value = "";
-      sendVoiceTurn({ userText: val });
+      sendVoiceTurn({ userText: val }).catch((err) => {
+        console.warn("Voice turn text submit error:", err);
+      });
     });
   }
 

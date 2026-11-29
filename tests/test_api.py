@@ -644,14 +644,15 @@ def test_frontend_stale_audio_and_form_session_seq():
 
 
 def test_frontend_safe_json_and_concise_prompt_playback():
-    """Verify frontend uses safeJsonParse, contentType checks, and speaks first_prompt_native directly."""
+    """Verify frontend uses safeReadJson, contentType checks, and speaks first_prompt_native directly."""
     app_js_path = Path(__file__).resolve().parent.parent / "frontend" / "app.js"
     app_js = app_js_path.read_text(encoding="utf-8")
 
     # 1. Safe JSON parser helper exists and is used
-    assert "async function safeJsonParse(response)" in app_js
-    assert "await safeJsonParse(resp)" in app_js
-    assert 'contentType.includes("audio/")' in app_js
+    assert "async function safeReadJson(response)" in app_js
+    assert "const safeJsonParse = safeReadJson;" in app_js
+    assert "await safeReadJson(resp)" in app_js
+    assert 'contentType.startsWith("audio/")' in app_js
 
     # 2. Open form and sample document do not prepend summary_native to first_prompt_native
     assert "formSession.first_prompt_native || formSession.first_prompt_ur || formSession.summary_native" in app_js
