@@ -95,7 +95,9 @@ def is_path_writable(target: Path) -> bool:
 
 
 def resolve_db_path(candidate_path: Path | str | None = None) -> Path:
-    """Resolve database path, falling back to /tmp/app.db if target directory/filesystem is read-only."""
+    """Resolve database path, falling back to /tmp/app.db if target directory/filesystem is read-only or running on Vercel."""
+    if os.getenv("VERCEL"):
+        return Path("/tmp/app.db")
     candidate = (
         Path(candidate_path)
         if candidate_path is not None
@@ -114,6 +116,17 @@ def resolve_db_path(candidate_path: Path | str | None = None) -> Path:
 setup_google_credentials()
 
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
+raw_gemini_keys = os.getenv("GEMINI_API_KEYS", "").strip()
+GEMINI_API_KEYS: list[str] = [k.strip() for k in raw_gemini_keys.split(",") if k.strip()]
+if not GEMINI_API_KEYS and GEMINI_API_KEY:
+    GEMINI_API_KEYS = [GEMINI_API_KEY]
+elif GEMINI_API_KEYS and not GEMINI_API_KEY:
+    GEMINI_API_KEY = GEMINI_API_KEYS[0]
+
+# Literacy Bridge Credits API & Dedicated TTS configuration
+LITERACY_BRIDGE_API_URL: str = os.getenv("LITERACY_BRIDGE_API_URL", "").strip().rstrip("/")
+LITERACY_BRIDGE_API_KEY: str = os.getenv("LITERACY_BRIDGE_API_KEY", "").strip()
+LITERACY_BRIDGE_TTS_URL: str = os.getenv("LITERACY_BRIDGE_TTS_URL", "").strip()
 
 # Google Cloud Vertex AI configuration
 GOOGLE_GENAI_USE_VERTEXAI: bool = os.getenv(
@@ -125,21 +138,10 @@ GOOGLE_CLOUD_LOCATION: str = (
     os.getenv("GOOGLE_CLOUD_LOCATION", _default_location).strip() or _default_location
 )
 
-# Primary multimodal model:
-# On Vertex AI, gemini-3.8-flash is primary; on AI Studio, default to gemini-3.5-flash-lite
-_default_primary = "gemini-3.8-flash" if GOOGLE_GENAI_USE_VERTEXAI else "gemini-3.5-flash-lite"
-GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "").strip() or _default_primary
+# Active multimodal model and fallback chain
+GEMINI_MODEL: str = "gemini-3.5-flash-lite"
 
-# Fallback chain across text/multimodal models if primary is overloaded or rate-limited
-_default_fallbacks = (
-    "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.5-flash,gemini-2.5-flash-lite"
-    if GOOGLE_GENAI_USE_VERTEXAI
-    else "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.5-flash,gemini-2.5-flash-lite"
-)
-_raw_fallbacks = os.getenv("GEMINI_FALLBACK_MODELS", _default_fallbacks)
-GEMINI_FALLBACK_MODELS: list[str] = list(
-    dict.fromkeys(m.strip() for m in _raw_fallbacks.split(",") if m.strip())
-)
+GEMINI_FALLBACK_MODELS: list[str] = ["gemini-3.8-flash"]
 
 # Dedicated Gemini Native Audio/TTS models with automatic fallback
 # Primary is gemini-3.8-flash-tts on Vertex AI

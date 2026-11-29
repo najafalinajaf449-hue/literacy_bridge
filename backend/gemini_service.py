@@ -20,12 +20,16 @@ from pydantic import BaseModel, Field, model_validator
 from backend import database
 from backend.config import (
     GEMINI_API_KEY,
+    GEMINI_API_KEYS,
     GEMINI_FALLBACK_MODELS,
     GEMINI_MODEL,
     GEMINI_TTS_MODELS,
     GOOGLE_CLOUD_LOCATION,
     GOOGLE_CLOUD_PROJECT,
     GOOGLE_GENAI_USE_VERTEXAI,
+    LITERACY_BRIDGE_API_KEY,
+    LITERACY_BRIDGE_API_URL,
+    LITERACY_BRIDGE_TTS_URL,
     USE_GEMINI_TTS,
     setup_google_credentials,
 )
@@ -34,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 
 def normalize_audio_mime_type(mime_type: str | None, filename: str | None = None) -> str:
-    clean_mime = (mime_type or "").split(";")[0].strip().lower()
+    clean_mime = (mime_type or "audio/webm").split(";")[0].strip().lower()
     if clean_mime in ("application/octet-stream", ""):
         suffix = os.path.splitext(filename or "")[1].lower()
         return "audio/mp4" if suffix in (".mp4", ".m4a") else "audio/webm"
@@ -97,6 +101,52 @@ _IN_MEMORY_AUDIO_CACHE: dict[tuple[str, str], tuple[bytes, str]] = {}
 
 # Reusable client instances: (vertexai, project, location, api_key) -> genai.Client
 _CLIENT_INSTANCES: dict[tuple[bool, str, str, str], genai.Client] = {}
+_GENERATION_BACKOFF_SECONDS = (0.8, 2.0)
+
+
+def _configured_api_keys() -> list[str]:
+    configured = os.getenv("GEMINI_API_KEYS", "")
+    keys = [key.strip() for key in configured.split(",") if key.strip()]
+    if keys:
+        return list(dict.fromkeys(keys))
+    fallback = os.getenv("GEMINI_API_KEY", GEMINI_API_KEY).strip()
+    return [fallback] if fallback else []
+
+
+def _is_rotation_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None)
+    status = str(getattr(exc, "status", "") or "").upper()
+    message = str(exc).upper()
+    return (
+        code in (403, 429, 503)
+        or any(marker in status or marker in message for marker in (
+            "PERMISSION_DENIED",
+            "RESOURCE_EXHAUSTED",
+            "INVALID_ARGUMENT",
+            "SERVICE_UNAVAILABLE",
+            "UNAVAILABLE",
+            "400",
+            "403",
+            "429",
+            "503",
+        ))
+    )
+
+
+def _is_unavailable_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None)
+    status = str(getattr(exc, "status", "") or "").upper()
+    message = str(exc).upper()
+    return code == 503 or any(
+        marker in status or marker in message
+        for marker in (
+            "UNAVAILABLE",
+            "HIGH DEMAND",
+            "HIGH-DEMAND",
+            "HIGH_DEMAND",
+            "SERVER OVERLOADED",
+        )
+    )
 
 
 def reset_client_singletons() -> None:
@@ -161,6 +211,35 @@ def get_language_instructions(language: str) -> tuple[str, str, str]:
     return "Urdu", "اردو رسم الخط", URDU_SCRIPT_INSTRUCTION
 
 
+def _normalize_sindhi_for_urdu_tts(text: str) -> str:
+    replacements = (
+        ("ٻ", "ب"),
+        ("ڀ", "بھ"),
+        ("ٺ", "ٹھ"),
+        ("ٽ", "ٹ"),
+        ("ٿ", "تھ"),
+        ("ڄ", "ج"),
+        ("ڃ", "نج"),
+        ("ڇ", "چھ"),
+        ("ڌ", "دھ"),
+        ("ڊ", "ڈ"),
+        ("ڍ", "ڈھ"),
+        ("ڏ", "ڈ"),
+        ("ڙ", "ڑ"),
+        ("ڦ", "پھ"),
+        ("ڪ", "ک"),
+        ("ڳ", "گ"),
+        ("گھ", "گھ"),
+        ("ڱ", "نگ"),
+        ("ڻ", "ن"),
+        ("۽", "اور"),
+        ("۾", "میں"),
+    )
+    for source, target in replacements:
+        text = text.replace(source, target)
+    return text
+
+
 def pcm_to_riff_wav(
     pcm_bytes: bytes,
     channels: int = 1,
@@ -179,26 +258,112 @@ def pcm_to_riff_wav(
     return buf.getvalue()
 
 
+def synthesize_literacy_bridge_tts(
+    text: str,
+    language: str = "urdu",
+    voice_name: str = "default",
+    timeout: float = 8.0,
+    tts_url: str | None = None,
+    api_key: str | None = None,
+) -> tuple[bytes, str] | None:
+    """Synthesize speech using Literacy Bridge dedicated credits TTS API or proxy endpoint.
+
+    Prioritized when LITERACY_BRIDGE_TTS_URL or LITERACY_BRIDGE_API_KEY or LITERACY_BRIDGE_API_URL is configured.
+    Supports Sindhi and Urdu. Accepts raw audio stream or JSON payload containing base64 audio.
+    """
+    clean_text = (text or "").strip()
+    if not clean_text:
+        return None
+
+    resolved_tts_url = (tts_url or os.getenv("LITERACY_BRIDGE_TTS_URL") or LITERACY_BRIDGE_TTS_URL or "").strip()
+    api_url = (os.getenv("LITERACY_BRIDGE_API_URL") or LITERACY_BRIDGE_API_URL or "").strip()
+    if not resolved_tts_url and api_url:
+        resolved_tts_url = f"{api_url.rstrip('/')}/api/speak"
+
+    if not resolved_tts_url:
+        return None
+
+    resolved_key = (api_key or os.getenv("LITERACY_BRIDGE_API_KEY") or LITERACY_BRIDGE_API_KEY or "").strip()
+    clean_lang = (language or "urdu").strip().lower()
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "Accept": "audio/*, application/json",
+    }
+    if resolved_key:
+        headers["Authorization"] = f"Bearer {resolved_key}"
+        headers["X-API-Key"] = resolved_key
+
+    payload = {
+        "text": clean_text,
+        "language": clean_lang,
+        "voice": voice_name,
+    }
+
+    try:
+        import httpx
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.post(resolved_tts_url, json=payload, headers=headers)
+            if resp.status_code == 200:
+                content_type = resp.headers.get("content-type", "").lower()
+                if "audio" in content_type:
+                    mime = "audio/mpeg" if ("mpeg" in content_type or "mp3" in content_type) else "audio/wav"
+                    return resp.content, mime
+                # Try parsing JSON with audio_base64 or audio
+                try:
+                    data = resp.json()
+                    b64_audio = data.get("audio_base64") or data.get("audio")
+                    if b64_audio:
+                        raw = base64.b64decode(b64_audio)
+                        mime = data.get("mime_type") or "audio/mpeg"
+                        return raw, mime
+                except Exception:
+                    if len(resp.content) > 100:
+                        return resp.content, "audio/mpeg"
+            else:
+                logger.warning(
+                    "Literacy Bridge TTS returned status %d: %s",
+                    resp.status_code,
+                    resp.text[:200],
+                )
+    except Exception as exc:
+        logger.warning("Literacy Bridge TTS request failed: %s", exc)
+
+    return None
+
+
 async def _async_edge_tts(text: str, language: str) -> tuple[bytes, str] | None:
-    """Generate speech using edge-tts with voice selection and automatic fallbacks."""
+    """Generate speech using the configured Edge Urdu voice with clean error catching and normalization."""
     try:
         import edge_tts
+        try:
+            from edge_tts.exceptions import NoAudioReceived
+        except ImportError:
+            NoAudioReceived = Exception  # type: ignore[misc, assignment]
     except ImportError:
         logger.error("edge-tts is not installed. Add it to requirements.txt.")
         return None
 
-    clean_lang = language.strip().lower()
-    # Voice candidates by language:
-    # For Sindhi: test candidate voices sd-PK-SalmanNeural / sd-IN-SagarNeural with automatic fallback to ur-PK-UzmaNeural
-    # For Urdu: primary ur-PK-UzmaNeural with fallback to ur-PK-AsadNeural
-    if clean_lang == "sindhi":
-        voice_candidates = ["sd-PK-SalmanNeural", "sd-IN-SagarNeural", "ur-PK-UzmaNeural", "ur-PK-AsadNeural"]
-    else:
-        voice_candidates = ["ur-PK-UzmaNeural", "ur-PK-AsadNeural", "ur-IN-SalmanNeural"]
+    clean_lang = (language or "urdu").strip().lower()
+    synthesis_text = (
+        _normalize_sindhi_for_urdu_tts(text) if clean_lang == "sindhi" else text
+    )
+    # Strip zero-width and invisible directional markers that trip NoAudioReceived
+    for zw in ("\u200b", "\u200c", "\u200d", "\ufeff", "\u200e", "\u200f"):
+        synthesis_text = synthesis_text.replace(zw, "")
+    synthesis_text = synthesis_text.strip()
+    if not synthesis_text:
+        return None
+
+    voice_candidates = [
+        "ur-PK-UzmaNeural",
+        "ur-PK-AsadNeural",
+        "ur-IN-GulNeural",
+        "hi-IN-SwaraNeural",
+    ]
 
     for voice in voice_candidates:
         try:
-            comm = edge_tts.Communicate(text, voice=voice)
+            comm = edge_tts.Communicate(synthesis_text, voice=voice)
             chunks: list[bytes] = []
             async for chunk in comm.stream():
                 if chunk.get("type") == "audio" and chunk.get("data"):
@@ -206,8 +371,13 @@ async def _async_edge_tts(text: str, language: str) -> tuple[bytes, str] | None:
             data = b"".join(chunks)
             if data:
                 return (data, "audio/mpeg")
-        except Exception as exc:
-            logger.debug("edge-tts voice %s failed for %s: %s", voice, clean_lang, exc)
+        except (NoAudioReceived, Exception) as exc:
+            logger.warning(
+                "edge-tts voice %s failed for %s: %r",
+                voice,
+                clean_lang,
+                exc,
+            )
             continue
 
     logger.warning("All edge-tts voice candidates failed for %s text: %s", clean_lang, text[:40])
@@ -772,13 +942,10 @@ class GeminiService:
         project: str | None = None,
         location: str | None = None,
     ) -> None:
-        if vertexai is not None:
-            self.vertexai = bool(vertexai)
-        elif api_key is not None:
-            # Explicit API key provided (e.g. In unit tests for AI Studio)
-            self.vertexai = False
-        else:
-            self.vertexai = GOOGLE_GENAI_USE_VERTEXAI
+        vertex_mode_enabled = (
+            os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "false").strip().lower() == "true"
+        )
+        self.vertexai = vertex_mode_enabled and bool(vertexai is not False)
 
         # Ensure credentials file is written if GOOGLE_CREDENTIALS_JSON is set
         setup_google_credentials()
@@ -792,44 +959,23 @@ class GeminiService:
         self.location = (
             location
             if location is not None
-            else (GOOGLE_CLOUD_LOCATION or default_loc)
+            else os.getenv("GOOGLE_CLOUD_LOCATION", default_loc)
         ).strip() or default_loc
 
-        if api_key is not None:
-            self.api_key = api_key.strip()
-        else:
-            self.api_key = "" if self.vertexai else GEMINI_API_KEY.strip()
-
         if self.vertexai:
-            default_primary = "gemini-3.8-flash"
-            default_chain = [
-                "gemini-3.8-flash",
-                "gemini-3.5-flash-lite",
-                "gemini-3.5-flash",
-                "gemini-2.5-flash-lite",
-            ]
+            self.api_keys: list[str] = []
+        elif api_key is not None:
+            self.api_keys = [api_key.strip()] if api_key.strip() else []
         else:
-            default_primary = "gemini-3.5-flash-lite"
-            default_chain = [
-                "gemini-3.5-flash-lite",
-                "gemini-3.8-flash",
-                "gemini-3.5-flash",
-                "gemini-2.5-flash-lite",
-            ]
+            self.api_keys = _configured_api_keys()
+        self.api_key = self.api_keys[0] if self.api_keys else ""
 
-        if model:
-            primary = model
-        elif self.vertexai == GOOGLE_GENAI_USE_VERTEXAI:
-            primary = GEMINI_MODEL or default_primary
-        else:
-            primary = default_primary
+        default_primary = GEMINI_MODEL
+        default_chain = [default_primary, *GEMINI_FALLBACK_MODELS]
 
-        if fallback_models is not None:
-            fallbacks = fallback_models
-        elif self.vertexai == GOOGLE_GENAI_USE_VERTEXAI:
-            fallbacks = GEMINI_FALLBACK_MODELS
-        else:
-            fallbacks = default_chain
+        primary = model or default_primary
+
+        fallbacks = fallback_models if fallback_models is not None else GEMINI_FALLBACK_MODELS
 
         self.models: list[str] = list(
             dict.fromkeys([primary, *fallbacks, *default_chain])
@@ -854,8 +1000,9 @@ class GeminiService:
         self._custom_model_passed = bool(model or fallback_models)
         self._client: genai.Client | None = None
 
-    def _get_client(self) -> genai.Client:
-        if self._client is not None:
+    def _get_client(self, api_key: str | None = None) -> genai.Client:
+        selected_key = (api_key if api_key is not None else self.api_key).strip()
+        if self._client is not None and (self.vertexai or selected_key == self.api_key):
             return self._client
 
         # Ensure credentials file is written and env var set before initializing genai.Client
@@ -863,10 +1010,12 @@ class GeminiService:
         if not self.project and os.getenv("GOOGLE_CLOUD_PROJECT"):
             self.project = os.getenv("GOOGLE_CLOUD_PROJECT", "").strip()
 
-        client_key = (self.vertexai, self.project, self.location, self.api_key)
+        client_key = (self.vertexai, self.project, self.location, selected_key)
         if client_key in _CLIENT_INSTANCES:
-            self._client = _CLIENT_INSTANCES[client_key]
-            return self._client
+            client = _CLIENT_INSTANCES[client_key]
+            if self.vertexai or selected_key == self.api_key:
+                self._client = client
+            return client
 
         if self.vertexai:
             client_kwargs: dict[str, Any] = {"vertexai": True}
@@ -877,15 +1026,67 @@ class GeminiService:
             # Do NOT pass api_key when vertexai=True
             client = genai.Client(**client_kwargs)
         else:
-            if not self.api_key:
+            if not selected_key:
                 raise RuntimeError(
-                    "GEMINI_API_KEY is not configured. Add it to your .env file or set GOOGLE_GENAI_USE_VERTEXAI=true before calling Gemini."
+                    "GEMINI_API_KEYS or GEMINI_API_KEY is not configured. Add a Google AI Studio key to your .env file, or set GOOGLE_GENAI_USE_VERTEXAI=true."
                 )
-            client = genai.Client(api_key=self.api_key)
+            client = genai.Client(api_key=selected_key)
 
         _CLIENT_INSTANCES[client_key] = client
-        self._client = client
-        return self._client
+        if self.vertexai or selected_key == self.api_key:
+            self._client = client
+        return client
+
+    def _generate_with_rotation(
+        self,
+        contents: list[Any],
+        config: types.GenerateContentConfig | None = None,
+        models: list[str] | None = None,
+    ) -> types.GenerateContentResponse:
+        """Try every configured key/model pair after quota or service failures."""
+        keys = [""] if self.vertexai else self.api_keys
+        if not keys:
+            raise RuntimeError(
+                "GEMINI_API_KEYS or GEMINI_API_KEY is not configured. Add a Google AI Studio key to your .env file."
+            )
+        models_to_try = models or self.models
+        last_error: Exception | None = None
+        for key_index, key in enumerate(keys, start=1):
+            for model_name in models_to_try:
+                for retry_index in range(len(_GENERATION_BACKOFF_SECONDS) + 1):
+                    try:
+                        client = self._get_client(key if key else None)
+                        request = {"model": model_name, "contents": contents}
+                        if config is not None:
+                            request["config"] = config
+                        return client.models.generate_content(**request)
+                    except Exception as exc:
+                        last_error = exc
+                        status = str(getattr(exc, "status", "") or "").upper()
+                        if _is_unavailable_error(exc):
+                            if retry_index < len(_GENERATION_BACKOFF_SECONDS):
+                                delay = _GENERATION_BACKOFF_SECONDS[retry_index]
+                                logger.warning(
+                                    "Gemini model %s is temporarily unavailable; retrying key slot %d in %.1fs: %s",
+                                    model_name,
+                                    key_index,
+                                    delay,
+                                    exc,
+                                )
+                                time.sleep(delay)
+                                continue
+                        if _is_rotation_error(exc) or _is_unavailable_error(exc) or "NOT_FOUND" in status:
+                            logger.warning(
+                                "Gemini request failed for key slot %d and model %s; rotating: %s",
+                                key_index,
+                                model_name,
+                                exc,
+                            )
+                            break
+                        raise
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("No Gemini API keys or models are configured.")
 
     def _generate_with_fallback(
         self,
@@ -894,64 +1095,8 @@ class GeminiService:
         config: types.GenerateContentConfig,
         models: list[str] | None = None,
     ) -> types.GenerateContentResponse:
-        """Call Gemini models with automatic retry (up to 3 attempts with exponential backoff)
-        on 503 UNAVAILABLE or 429 errors, falling back across the chain of models if overloaded.
-        """
-        client = self._get_client()
-        last_error: Exception | None = None
-        models_to_try = models or self.models
-
-        for model_idx, model_name in enumerate(models_to_try):
-            for attempt in range(self.max_attempts_per_model):
-                try:
-                    return client.models.generate_content(
-                        model=model_name,
-                        contents=contents,
-                        config=config,
-                    )
-                except Exception as exc:
-                    last_error = exc
-                    status_code = getattr(exc, "code", None)
-                    status_str = str(getattr(exc, "status", "") or "").upper()
-
-                    if status_code == 404 or "NOT_FOUND" in status_str:
-                        logger.warning(
-                            "Model %s not found (404), switching to next fallback in chain.",
-                            model_name,
-                        )
-                        break
-
-                    if is_retryable_gemini_error(exc):
-                        if attempt < self.max_attempts_per_model - 1:
-                            wait_time = self.initial_backoff_seconds * (2**attempt)
-                            logger.warning(
-                                "Model %s returned retryable error (attempt %d/%d): %s. "
-                                "Retrying in %.1fs...",
-                                model_name,
-                                attempt + 1,
-                                self.max_attempts_per_model,
-                                exc,
-                                wait_time,
-                            )
-                            time.sleep(wait_time)
-                            continue
-                        else:
-                            has_next = model_idx < len(models_to_try) - 1
-                            next_model = models_to_try[model_idx + 1] if has_next else "None"
-                            logger.warning(
-                                "Model %s exhausted %d attempts on 503/429. "
-                                "Switching to next model in fallback chain: %s",
-                                model_name,
-                                self.max_attempts_per_model,
-                                next_model,
-                            )
-                            break
-
-                    raise
-
-        if last_error is not None:
-            raise last_error
-        raise RuntimeError("No Gemini models available for generation.")
+        """Generate content while rotating through configured keys and models."""
+        return self._generate_with_rotation(contents, config, models)
 
     async def _agenerate_with_fallback(
         self,
@@ -960,62 +1105,77 @@ class GeminiService:
         config: types.GenerateContentConfig,
         models: list[str] | None = None,
     ) -> types.GenerateContentResponse:
-        """Asynchronously call Gemini models with automatic retry and model fallback using client.aio."""
-        client = self._get_client()
+        """Asynchronously call Gemini models with bounded backoff and rotation."""
+        return await self._agenerate_with_rotation(contents, config, models)
+
+    async def _agenerate_with_rotation(
+        self,
+        contents: list[Any],
+        config: types.GenerateContentConfig | None = None,
+        models: list[str] | None = None,
+    ) -> types.GenerateContentResponse:
+        """Try every configured key/model pair with bounded retries for 503s."""
+        keys = [""] if self.vertexai else self.api_keys
+        if not keys:
+            raise RuntimeError(
+                "GEMINI_API_KEYS or GEMINI_API_KEY is not configured. Add a Google AI Studio key to your .env file."
+            )
         last_error: Exception | None = None
-        models_to_try = models or self.models
-
-        for model_idx, model_name in enumerate(models_to_try):
-            for attempt in range(self.max_attempts_per_model):
-                try:
-                    return await client.aio.models.generate_content(
-                        model=model_name,
-                        contents=contents,
-                        config=config,
-                    )
-                except Exception as exc:
-                    last_error = exc
-                    status_code = getattr(exc, "code", None)
-                    status_str = str(getattr(exc, "status", "") or "").upper()
-
-                    if status_code == 404 or "NOT_FOUND" in status_str:
-                        logger.warning(
-                            "Model %s not found (404), switching to next fallback in chain.",
-                            model_name,
-                        )
-                        break
-
-                    if is_retryable_gemini_error(exc):
-                        if attempt < self.max_attempts_per_model - 1:
-                            wait_time = self.initial_backoff_seconds * (2**attempt)
+        for key_index, key in enumerate(keys, start=1):
+            for model_name in models or self.models:
+                for retry_index in range(len(_GENERATION_BACKOFF_SECONDS) + 1):
+                    try:
+                        client = self._get_client(key if key else None)
+                        request = {"model": model_name, "contents": contents}
+                        if config is not None:
+                            request["config"] = config
+                        return await client.aio.models.generate_content(**request)
+                    except Exception as exc:
+                        last_error = exc
+                        status = str(getattr(exc, "status", "") or "").upper()
+                        if _is_unavailable_error(exc):
+                            if retry_index < len(_GENERATION_BACKOFF_SECONDS):
+                                delay = _GENERATION_BACKOFF_SECONDS[retry_index]
+                                logger.warning(
+                                    "Gemini model %s is temporarily unavailable; retrying key slot %d in %.1fs: %s",
+                                    model_name,
+                                    key_index,
+                                    delay,
+                                    exc,
+                                )
+                                await asyncio.sleep(delay)
+                                continue
+                        if _is_rotation_error(exc) or _is_unavailable_error(exc) or "NOT_FOUND" in status:
                             logger.warning(
-                                "Model %s returned retryable error (attempt %d/%d): %s. "
-                                "Retrying in %.1fs...",
+                                "Gemini request failed for key slot %d and model %s; rotating: %s",
+                                key_index,
                                 model_name,
-                                attempt + 1,
-                                self.max_attempts_per_model,
                                 exc,
-                                wait_time,
-                            )
-                            await asyncio.sleep(wait_time)
-                            continue
-                        else:
-                            has_next = model_idx < len(models_to_try) - 1
-                            next_model = models_to_try[model_idx + 1] if has_next else "None"
-                            logger.warning(
-                                "Model %s exhausted %d attempts on 503/429. "
-                                "Switching to next model in fallback chain: %s",
-                                model_name,
-                                self.max_attempts_per_model,
-                                next_model,
                             )
                             break
-
-                    raise
-
+                        raise
         if last_error is not None:
             raise last_error
-        raise RuntimeError("No Gemini models available for generation.")
+        raise RuntimeError("No Gemini API keys or models are configured.")
+
+    def synthesize_literacy_bridge_tts(
+        self,
+        text: str,
+        language: str = "urdu",
+        voice_name: str = "default",
+        timeout: float = 8.0,
+        tts_url: str | None = None,
+        api_key: str | None = None,
+    ) -> tuple[bytes, str] | None:
+        """Call Literacy Bridge dedicated credits TTS API or proxy."""
+        return synthesize_literacy_bridge_tts(
+            text=text,
+            language=language,
+            voice_name=voice_name,
+            timeout=timeout,
+            tts_url=tts_url,
+            api_key=api_key,
+        )
 
     def synthesize_google_cloud_tts(
         self,
@@ -1079,7 +1239,29 @@ class GeminiService:
         audio_bytes: bytes | None = None
         audio_mime: str = "audio/mpeg"
 
-        if clean_lang == "sindhi":
+        # 0. Prioritize Literacy Bridge dedicated credits TTS API if configured
+        lb_tts_url = os.getenv("LITERACY_BRIDGE_TTS_URL") or LITERACY_BRIDGE_TTS_URL
+        lb_api_key = os.getenv("LITERACY_BRIDGE_API_KEY") or LITERACY_BRIDGE_API_KEY
+        lb_api_url = os.getenv("LITERACY_BRIDGE_API_URL") or LITERACY_BRIDGE_API_URL
+        if lb_tts_url or lb_api_key or lb_api_url:
+            try:
+                lb_res = self.synthesize_literacy_bridge_tts(
+                    cleaned_text,
+                    language=clean_lang,
+                    voice_name=voice_name,
+                    tts_url=lb_tts_url,
+                    api_key=lb_api_key,
+                )
+                if lb_res:
+                    audio_bytes, audio_mime = lb_res
+            except Exception as exc:
+                logger.debug("Literacy Bridge TTS call failed: %s", exc)
+
+        if not audio_bytes and not self.vertexai:
+            edge_res = generate_edge_tts_backup(cleaned_text, language=clean_lang)
+            if edge_res:
+                audio_bytes, audio_mime = edge_res
+        elif not audio_bytes and clean_lang == "sindhi":
             # --- SINDHI ROUTING: Gemini native TTS first for authentic Sindhi speech ---
             # Prioritize active 2026 Vertex AI TTS models: gemini-3.8-flash-tts, gemini-3.8-flash-lite-tts, gemini-2.5-flash-tts
             sindhi_models: list[str] = []
@@ -1168,7 +1350,7 @@ class GeminiService:
                 if backup_res:
                     audio_bytes, audio_mime = backup_res
 
-        else:
+        elif not audio_bytes:
             # --- URDU (AND OTHER) ROUTING: edge-tts (ur-PK-UzmaNeural) first to save Gemini quota ---
             edge_res = generate_edge_tts_backup(cleaned_text, language=clean_lang)
             if edge_res:
@@ -1389,10 +1571,11 @@ class GeminiService:
             )
 
         if audio_bytes and len(audio_bytes) >= 500:
+            clean_mime = normalize_audio_mime_type(audio_mime_type)
             parts.append(
                 types.Part.from_bytes(
                     data=audio_bytes,
-                    mime_type=normalize_audio_mime_type(audio_mime_type),
+                    mime_type=clean_mime,
                 )
             )
             parts.append(
@@ -1408,22 +1591,14 @@ class GeminiService:
             f"Always write all '_native' and '_ur' fields in proper {lang_name} script ({lang_script}), never Romanized."
         )
 
-        # Zero thinking budget for minimum latency on voice turns
-        thinking_config = types.ThinkingConfig(thinking_budget=0)
         config = types.GenerateContentConfig(
             system_instruction=system_instruction,
             response_mime_type="application/json",
             response_schema=VoiceTurnResult,
             temperature=0.2,
-            thinking_config=thinking_config,
         )
 
-        # For voice turns: prioritize gemini-3.5-flash-lite, then gemini-3.8-flash
-        voice_models = (
-            self.models
-            if self._custom_model_passed
-            else ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.5-flash-lite"]
-        )
+        voice_models = self.models
         return parts, config, voice_models
 
     def _parse_voice_turn_response(
@@ -1534,10 +1709,11 @@ class GeminiService:
 
         parts: list[Any] = []
         if audio_bytes and len(audio_bytes) >= 500:
+            clean_mime = normalize_audio_mime_type(audio_mime_type)
             parts.append(
                 types.Part.from_bytes(
                     data=audio_bytes,
-                    mime_type=normalize_audio_mime_type(audio_mime_type),
+                    mime_type=clean_mime,
                 )
             )
             parts.append(
@@ -1553,20 +1729,14 @@ class GeminiService:
             f"Always provide warm spoken reply in {lang_name} script ({lang_script})."
         )
 
-        thinking_config = types.ThinkingConfig(thinking_budget=0)
         config = types.GenerateContentConfig(
             system_instruction=system_instruction,
             response_mime_type="application/json",
             response_schema=FormDiscoveryResult,
             temperature=0.2,
-            thinking_config=thinking_config,
         )
 
-        voice_models = (
-            self.models
-            if self._custom_model_passed
-            else ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.5-flash-lite"]
-        )
+        voice_models = self.models
         return parts, config, voice_models
 
     def _parse_discover_form_response(

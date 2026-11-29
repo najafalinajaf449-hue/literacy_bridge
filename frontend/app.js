@@ -22,6 +22,9 @@
     currentSessionData: null,
     editingFieldKey: null,
     activeAudioFetchController: null,
+    formSessionSeq: 0,
+    requestSeq: 0,
+    currentFormId: null,
   };
 
   // DOM Elements - Header & Views
@@ -406,6 +409,8 @@
 
   // 2. View Transition Functions
   function showHomeView() {
+    state.formSessionSeq++;
+    state.currentFormId = null;
     stopAudioPlayback();
     if (state.isListening) stopListeningUI();
     if (state.isHomeListening) stopHomeListeningUI();
@@ -418,6 +423,9 @@
   }
 
   function showActiveFormView(sessionData) {
+    state.formSessionSeq++;
+    const formId = (sessionData && (sessionData.matched_prototype || sessionData.session_id || sessionData.document_name)) || `form_${state.formSessionSeq}`;
+    state.currentFormId = formId;
     stopAudioPlayback();
     if (state.isHomeListening) stopHomeListeningUI();
 
@@ -471,13 +479,19 @@
   }
 
   function stopAudioPlayback() {
+    state.requestSeq++;
     if (state.activeAudioFetchController) {
-      state.activeAudioFetchController.abort();
+      try {
+        state.activeAudioFetchController.abort();
+      } catch (_e) {}
       state.activeAudioFetchController = null;
     }
     if (audioPlayer) {
       audioPlayer.pause();
-      audioPlayer.currentTime = 0;
+      try {
+        audioPlayer.currentTime = 0;
+        audioPlayer.src = "";
+      } catch (_e) {}
     }
     if ("speechSynthesis" in window) {
       window.speechSynthesis.cancel();
@@ -517,12 +531,19 @@
   }
 
   async function speakText(text, lang) {
+    const formId = arguments[2] !== undefined ? arguments[2] : null;
+    const reqSeq = arguments[3] !== undefined ? arguments[3] : null;
     if (!text) return;
     const targetLang = lang || state.language || state.selectedLang || "urdu";
     state.lastNativeText = text;
 
+    const currentForm = formId !== null ? formId : state.currentFormId;
+    const currentSeq = reqSeq !== null ? reqSeq : ++state.requestSeq;
+
     if (state.activeAudioFetchController) {
-      state.activeAudioFetchController.abort();
+      try {
+        state.activeAudioFetchController.abort();
+      } catch (_e) {}
     }
     const controller = new AbortController();
     state.activeAudioFetchController = controller;
@@ -534,6 +555,9 @@
         body: JSON.stringify({
           text: text,
           language: targetLang,
+          request_seq: currentSeq,
+          form_id: currentForm,
+          session_id: state.sessionId,
         }),
         signal: controller.signal,
       });
@@ -545,6 +569,16 @@
       const data = await resp.json();
       if (controller.signal.aborted) return;
       if (state.isHomeListening || state.isListening) return;
+
+      // STALE CHECK: Drop if a newer request was issued or user navigated away/switched forms
+      if (currentSeq !== state.requestSeq) {
+        console.log(`Discarding stale audio: currentSeq ${currentSeq} != requestSeq ${state.requestSeq}`);
+        return;
+      }
+      if (currentForm !== null && currentForm !== state.currentFormId) {
+        console.log(`Discarding stale audio: formId ${currentForm} != currentFormId ${state.currentFormId}`);
+        return;
+      }
 
       if (data && data.audio_base64) {
         playNativeAudio(data.audio_base64, data.mime_type || "audio/mpeg");
@@ -670,7 +704,7 @@
     if (audioBase64) {
       playNativeAudio(audioBase64, audioMime || "audio/wav");
     } else if (nativeText) {
-      speakText(nativeText, state.language || state.selectedLang);
+      speakText(nativeText, state.language || state.selectedLang, state.currentFormId);
     }
   }
 
@@ -722,9 +756,11 @@
     }
     if (homeMicBtn) homeMicBtn.disabled = true;
 
+    const currentSeq = ++state.requestSeq;
     const formData = new FormData();
     formData.append("language", state.selectedLang);
     formData.append("include_audio", "false");
+    formData.append("request_seq", currentSeq);
     if (userText) formData.append("user_text", userText);
     if (audioBlob) formData.append("audio", audioBlob, "home_voice.webm");
 
@@ -749,16 +785,9 @@
         homeDiscoveryStatus.hidden = false;
       }
 
-      // Always trigger audio playback after /api/discover-form regardless of action
-      // (whether list_forms, general_help, or open_form)
-      if (data.audio_base64) {
-        playNativeAudio(data.audio_base64, data.audio_mime_type || "audio/wav");
-      } else if (replyText) {
-        speakText(replyText, state.language || state.selectedLang);
-      }
-
-      // Only transition into form workspace if action === "open_form" and form_data is present
+      // If action === "open_form", transition into form workspace and auto-read form's prompt
       if (data.action === "open_form" && data.form_data) {
+        stopAudioPlayback();
         resetHomeMicUI();
         showActiveFormView(data.form_data);
 
@@ -770,8 +799,21 @@
           ? `${formSession.summary_en} ${formSession.first_prompt_en}`
           : (formSession.first_prompt_en || formSession.summary_en || data.reply_en);
 
-        renderAssistantMessage(bubbleEn, bubbleNative, null, null, false);
+        renderAssistantMessage(
+          bubbleEn,
+          bubbleNative,
+          formSession.audio_base64 || data.audio_base64,
+          formSession.audio_mime_type || data.audio_mime_type || "audio/wav",
+          true
+        );
       } else {
+        // For list_forms and general_help: speak the reply aloud on the home screen!
+        if (data.audio_base64) {
+          playNativeAudio(data.audio_base64, data.audio_mime_type || "audio/wav");
+        } else if (replyText) {
+          speakText(replyText, state.language || state.selectedLang, null, currentSeq);
+        }
+
         // Stay on home screen with mic button ready for next voice command
         state.isHomeListening = false;
         if (homeMicBtn) {
@@ -874,6 +916,9 @@
   // 5. One-Click Sample Document Handler & 2x2 Prototypes
   async function loadSampleDocument(sampleType) {
     stopAudioPlayback();
+    state.formSessionSeq++;
+    state.currentFormId = sampleType;
+    const thisFormId = sampleType;
     const waitMsg = state.selectedLang === "sindhi"
       ? `نمونو لوڊ ٿي رھيو آھي (${sampleType})...`
       : `نمونہ فارم تیار کیا جا رہا ہے (${sampleType})...`;
@@ -896,6 +941,10 @@
         throw new Error(data.detail || "Failed to load sample document");
       }
 
+      if (state.currentFormId !== thisFormId) {
+        return; // Stale: User clicked another form in the meantime
+      }
+
       hideUploadStatus();
       showActiveFormView(data);
 
@@ -906,7 +955,7 @@
         ? `${data.summary_en} ${data.first_prompt_en}`
         : (data.first_prompt_en || data.summary_en);
 
-      renderAssistantMessage(bubbleEn, bubbleNative, data.audio_base64, data.audio_mime_type);
+      renderAssistantMessage(bubbleEn, bubbleNative, data.audio_base64, data.audio_mime_type, true);
     } catch (err) {
       showUploadStatus(err.message || "Failed to load sample document", true);
     }
@@ -983,6 +1032,9 @@
   async function handleFileUpload(file) {
     if (!file) return;
     stopAudioPlayback();
+    state.formSessionSeq++;
+    const thisUploadId = `upload_${state.formSessionSeq}_${file.name}`;
+    state.currentFormId = thisUploadId;
 
     const waitMsg = state.selectedLang === "sindhi"
       ? `Analyzing "${file.name}"... / دستاويز جو جائزو ورتو پيو وڃي...`
@@ -996,6 +1048,8 @@
       formData.append("file", processedFile);
       formData.append("language", state.selectedLang);
       formData.append("include_audio", "false");
+      formData.append("form_id", thisUploadId);
+      formData.append("request_seq", state.requestSeq);
 
       const resp = await fetch("/api/analyze-document", {
         method: "POST",
@@ -1004,6 +1058,10 @@
       const data = await resp.json();
       if (!resp.ok) {
         throw new Error(data.detail || "Failed to analyze document");
+      }
+
+      if (state.currentFormId !== thisUploadId) {
+        return; // Stale: User switched or opened another form
       }
 
       hideUploadStatus();
@@ -1016,7 +1074,7 @@
         ? `${data.summary_en} ${data.first_prompt_en}`
         : (data.first_prompt_en || data.summary_en);
 
-      renderAssistantMessage(bubbleEn, bubbleNative, data.audio_base64, data.audio_mime_type);
+      renderAssistantMessage(bubbleEn, bubbleNative, data.audio_base64, data.audio_mime_type, true);
     } catch (err) {
       showUploadStatus(err.message || "Upload failed", true);
     }
@@ -1335,6 +1393,9 @@
     if (!state.sessionId) return;
     stopAudioPlayback();
 
+    const thisFormId = state.currentFormId;
+    const thisReqSeq = ++state.requestSeq;
+
     if (micHint) micHint.textContent = I18N[state.selectedLang].micThinking;
     if (micBtn) micBtn.disabled = true;
 
@@ -1342,6 +1403,8 @@
     formData.append("session_id", state.sessionId);
     formData.append("language", state.selectedLang);
     formData.append("include_audio", "false");
+    formData.append("form_id", thisFormId || state.sessionId || "");
+    formData.append("request_seq", thisReqSeq);
     if (userText) formData.append("user_text", userText);
     if (audioBlob) formData.append("audio", audioBlob, "voice.webm");
 
@@ -1353,6 +1416,10 @@
       const data = await resp.json();
       if (!resp.ok) {
         throw new Error(data.detail || "Voice turn failed");
+      }
+
+      if (thisFormId && state.currentFormId !== thisFormId) {
+        return; // Stale turn response, user switched forms
       }
 
       // Display transcribed user speech and clarification indicator
@@ -1378,7 +1445,8 @@
         data.reply_en,
         data.reply_native || data.reply_ur,
         data.audio_base64,
-        data.audio_mime_type
+        data.audio_mime_type,
+        true
       );
       if (micHint) micHint.textContent = I18N[state.selectedLang].micHintDefault;
     } catch (err) {

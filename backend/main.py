@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from backend import database
-from backend.config import DB_PATH, FRONTEND_DIR, GEMINI_MODEL, GEMINI_TTS_MODELS
+from backend.config import DB_PATH, GEMINI_MODEL, GEMINI_TTS_MODELS
 from backend.gemini_service import (
     DocumentAnalysisResult,
     GeminiService,
@@ -30,6 +30,7 @@ from backend.samples import SAMPLE_DOCUMENTS, build_sample_session_data
 ALLOWED_DOCUMENT_MIME_PREFIXES = ("image/",)
 ALLOWED_DOCUMENT_EXACT_MIMES = {"application/pdf"}
 MAX_FILE_BYTES = 20 * 1024 * 1024  # 20 MB
+BASE_DIR = Path(__file__).resolve().parent.parent
 
 _service_singleton: GeminiService | None = None
 
@@ -73,6 +74,9 @@ class SpeakRequest(BaseModel):
     text: str
     language: str = "urdu"
     voice: str = "Kore"
+    request_seq: int | None = None
+    form_id: str | None = None
+    session_id: str | None = None
 
 
 class SampleDocumentRequest(BaseModel):
@@ -84,6 +88,20 @@ class SampleDocumentRequest(BaseModel):
 def _clean_language(lang: str | None) -> str:
     cleaned = (lang or "urdu").strip().lower()
     return "sindhi" if cleaned in ("sindhi", "sd", "sd-pk") else "urdu"
+
+
+def _gemini_retry_status(exc: Exception) -> int | None:
+    code = getattr(exc, "code", None)
+    status = str(getattr(exc, "status", "") or "").upper()
+    message = str(exc).upper()
+    if code == 429 or "RESOURCE_EXHAUSTED" in status or "RESOURCE_EXHAUSTED" in message:
+        return 429
+    if code == 503 or any(
+        marker in status or marker in message
+        for marker in ("UNAVAILABLE", "HIGH DEMAND", "HIGH-DEMAND", "HIGH_DEMAND", "503")
+    ):
+        return 503
+    return None
 
 
 def _is_supported_document_mime(mime_type: str | None) -> bool:
@@ -218,6 +236,8 @@ async def discover_form(
     user_text: str | None = Form(None),
     language: str = Form("urdu"),
     include_audio: bool = Form(False),
+    request_seq: int | None = Form(None),
+    form_id: str | None = Form(None),
     gemini: GeminiService = Depends(get_gemini_service),
     db_path: Path = Depends(get_db_path),
 ) -> dict[str, Any]:
@@ -261,6 +281,16 @@ async def discover_form(
                     language=clean_lang,
                 )
         except Exception as exc:
+            retry_status = _gemini_retry_status(exc)
+            if retry_status is not None:
+                if clean_lang == "sindhi":
+                    retry_message = "هن وقت سروس تي گهڻو بار آهي. مهرباني ڪري ٿوري دير کان پوءِ ٻيهر ڪوشش ڪريو."
+                else:
+                    retry_message = "اس وقت سروس پر زیادہ درخواستوں کا دباؤ ہے۔ براہِ کرم تھوڑی دیر بعد دوبارہ کوشش کریں۔"
+                raise HTTPException(
+                    status_code=retry_status,
+                    detail=retry_message,
+                ) from exc
             raise HTTPException(status_code=500, detail=f"Failed to discover form: {exc}") from exc
 
     # Determine intent action ('list_forms', 'open_form', or 'general_help')
@@ -381,6 +411,8 @@ async def discover_form(
             "user_transcript_native": user_trans_native,
             "user_transcript_ur": user_trans_native,
             "form_data": form_payload,
+            "request_seq": request_seq,
+            "form_id": form_id or matched or session_id,
             # Backwards compatibility for existing clients:
             **form_payload,
         }
@@ -406,6 +438,8 @@ async def discover_form(
         "user_transcript_native": user_trans_native,
         "user_transcript_ur": user_trans_native,
         "form_data": None,
+        "request_seq": request_seq,
+        "form_id": form_id,
         "audio_base64": audio_base64,
         "audio_mime_type": audio_out_mime,
     }
@@ -420,12 +454,22 @@ def speak_text(
     lang = _clean_language(body.language)
     audio_res = gemini.generate_speech(text=body.text, language=lang, voice_name=body.voice)
     if not audio_res:
-        return {"audio_base64": None, "mime_type": None, "success": False}
+        return {
+            "audio_base64": None,
+            "mime_type": None,
+            "success": False,
+            "request_seq": body.request_seq,
+            "form_id": body.form_id,
+            "session_id": body.session_id,
+        }
     audio_bytes, mime_type = audio_res
     return {
         "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
         "mime_type": mime_type,
         "success": True,
+        "request_seq": body.request_seq,
+        "form_id": body.form_id,
+        "session_id": body.session_id,
     }
 
 
@@ -434,6 +478,8 @@ async def analyze_document(
     file: UploadFile = File(...),
     language: str = Form(default="urdu"),
     include_audio: bool = Form(default=False),
+    request_seq: int | None = Form(None),
+    form_id: str | None = Form(None),
     gemini: GeminiService = Depends(get_gemini_service),
     db_path: Path = Depends(get_db_path),
 ) -> dict[str, Any]:
@@ -532,6 +578,8 @@ async def analyze_document(
         "first_prompt_native": analysis.first_prompt_native,
         "audio_base64": audio_base64,
         "audio_mime_type": audio_mime,
+        "request_seq": request_seq,
+        "form_id": form_id or session_id,
     }
 
 
@@ -542,6 +590,8 @@ async def voice_turn(
     user_text: str | None = Form(default=None),
     language: str | None = Form(default=None),
     include_audio: bool = Form(default=False),
+    request_seq: int | None = Form(default=None),
+    form_id: str | None = Form(default=None),
     audio: UploadFile | None = File(default=None),
     gemini: GeminiService = Depends(get_gemini_service),
     db_path: Path = Depends(get_db_path),
@@ -555,6 +605,10 @@ async def voice_turn(
             language = payload.get("language")
         if "include_audio" in payload:
             include_audio = bool(payload.get("include_audio"))
+        if request_seq is None:
+            request_seq = payload.get("request_seq")
+        if form_id is None:
+            form_id = payload.get("form_id")
 
     if not session_id:
         raise HTTPException(status_code=400, detail="session_id is required.")
@@ -656,6 +710,8 @@ async def voice_turn(
         "updated_fields": updates_map,
         "audio_base64": audio_base64,
         "audio_mime_type": audio_mime,
+        "request_seq": request_seq,
+        "form_id": form_id or session_id,
     }
 
 
@@ -692,9 +748,13 @@ def patch_field(
     return updated
 
 
-if FRONTEND_DIR.exists():
-    app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+if (BASE_DIR / "frontend").exists():
+    app.mount(
+        "/static",
+        StaticFiles(directory=str(BASE_DIR / "frontend"), check_dir=False),
+        name="static",
+    )
 
     @app.get("/", include_in_schema=False)
     def serve_index() -> FileResponse:
-        return FileResponse(FRONTEND_DIR / "index.html")
+        return FileResponse(str(BASE_DIR / "frontend" / "index.html"))

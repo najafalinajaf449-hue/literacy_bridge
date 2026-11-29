@@ -1,6 +1,7 @@
 """Unit tests for GeminiService retry, exponential backoff, fallback chain, and speech generation."""
 
-from unittest.mock import MagicMock, patch
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from google.genai import errors
 
@@ -45,22 +46,19 @@ def test_is_retryable_gemini_error():
 def test_fallback_chain_initialization():
     service = GeminiService(
         api_key="test-key",
-        model="gemini-3.8-flash",
-        fallback_models=["gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-2.5-flash"],
+        model="gemini-3.5-flash-lite",
+        fallback_models=["gemini-3.8-flash"],
     )
-    assert service.models[0] == "gemini-3.8-flash"
-    assert "gemini-3.5-flash-lite" in service.models
-    assert "gemini-3-flash-preview" in service.models
-    assert "gemini-2.5-flash" in service.models
+    assert service.models == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
     assert len(service.tts_models) >= 2
 
 
 @patch("backend.gemini_service.time.sleep")
-def test_retry_on_503_success_on_second_attempt(mock_sleep):
+def test_retry_on_503_success_on_next_model(mock_sleep):
     service = GeminiService(
         api_key="test-key",
-        model="gemini-3.8-flash",
-        fallback_models=["gemini-3.5-flash-lite"],
+        model="gemini-3.5-flash-lite",
+        fallback_models=["gemini-3.8-flash"],
         max_attempts_per_model=3,
         initial_backoff_seconds=0.01,
     )
@@ -94,17 +92,87 @@ def test_retry_on_503_success_on_second_attempt(mock_sleep):
     assert result.language == "sindhi"
     assert "سنڌي" in result.summary_native
     assert mock_client.models.generate_content.call_count == 2
-    mock_sleep.assert_called_once_with(0.01)
+    calls = mock_client.models.generate_content.call_args_list
+    assert calls[0].kwargs["model"] == "gemini-3.5-flash-lite"
+    assert calls[1].kwargs["model"] == "gemini-3.5-flash-lite"
+    mock_sleep.assert_called_once_with(0.8)
 
 
 @patch("backend.gemini_service.time.sleep")
-def test_fallback_switches_model_after_exhausting_3_attempts(mock_sleep):
+def test_503_retries_then_rotates_to_fallback_model(mock_sleep):
     service = GeminiService(
         api_key="test-key",
-        model="gemini-3.8-flash",
-        fallback_models=["gemini-3.5-flash-lite", "gemini-2.5-flash"],
-        max_attempts_per_model=3,
-        initial_backoff_seconds=0.01,
+        model="gemini-3.5-flash-lite",
+        fallback_models=["gemini-3.8-flash"],
+    )
+    mock_client = MagicMock()
+    service._client = mock_client
+    error_503 = errors.APIError(503, {"error": {"code": 503, "status": "UNAVAILABLE"}})
+    response = MagicMock()
+    mock_client.models.generate_content.side_effect = [error_503, error_503, error_503, response]
+
+    result = service._generate_with_rotation(["hello"])
+
+    assert result is response
+    assert [call.kwargs["model"] for call in mock_client.models.generate_content.call_args_list] == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+    ]
+    assert [call.args[0] for call in mock_sleep.call_args_list] == [0.8, 2.0]
+
+
+def test_async_503_retries_with_backoff_and_rotates():
+    service = GeminiService(api_key="test-key")
+    mock_client = MagicMock()
+    error_503 = errors.APIError(503, {"error": {"code": 503, "status": "UNAVAILABLE"}})
+    response = MagicMock()
+    mock_client.aio.models.generate_content = AsyncMock(side_effect=[error_503, response])
+    service._get_client = MagicMock(return_value=mock_client)
+    sleep = AsyncMock()
+
+    async def run_rotation():
+        with patch("backend.gemini_service.asyncio.sleep", sleep):
+            return await service._agenerate_with_rotation(
+                ["hello"], models=["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+            )
+
+    result = asyncio.run(run_rotation())
+
+    assert result is response
+    assert mock_client.aio.models.generate_content.call_count == 2
+    assert [call.kwargs["model"] for call in mock_client.aio.models.generate_content.call_args_list] == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+    ]
+    sleep.assert_awaited_once_with(0.8)
+
+
+def test_invalid_argument_rotates_to_fallback_model():
+    service = GeminiService(api_key="test-key")
+    mock_client = MagicMock()
+    service._client = mock_client
+    invalid_argument = errors.APIError(
+        400, {"error": {"code": 400, "status": "INVALID_ARGUMENT"}}
+    )
+    response = MagicMock()
+    mock_client.models.generate_content.side_effect = [invalid_argument, response]
+
+    result = service._generate_with_rotation(["hello"])
+
+    assert result is response
+    assert [call.kwargs["model"] for call in mock_client.models.generate_content.call_args_list] == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+    ]
+
+
+def test_fallback_switches_model_after_429():
+    service = GeminiService(
+        api_key="test-key",
+        model="gemini-3.5-flash-lite",
+        fallback_models=["gemini-3.8-flash"],
     )
     
     mock_client = MagicMock()
@@ -123,7 +191,7 @@ def test_fallback_switches_model_after_exhausting_3_attempts(mock_sleep):
         all_required_completed=True,
     )
 
-    mock_client.models.generate_content.side_effect = [err_429, err_429, err_429, success_resp]
+    mock_client.models.generate_content.side_effect = [err_429, success_resp]
 
     result = service.process_voice_turn(
         session_data={"document_type": "Form", "fields": [], "turns": []},
@@ -132,16 +200,46 @@ def test_fallback_switches_model_after_exhausting_3_attempts(mock_sleep):
     )
 
     assert result.all_required_completed is True
-    assert mock_client.models.generate_content.call_count == 4
+    assert mock_client.models.generate_content.call_count == 2
     
     calls = mock_client.models.generate_content.call_args_list
-    assert calls[0].kwargs["model"] == "gemini-3.8-flash"
+    assert calls[0].kwargs["model"] == "gemini-3.5-flash-lite"
     assert calls[1].kwargs["model"] == "gemini-3.8-flash"
-    assert calls[2].kwargs["model"] == "gemini-3.8-flash"
-    assert calls[3].kwargs["model"] == "gemini-3.5-flash-lite"
 
 
-def test_generate_speech_sindhi_uses_gemini_first():
+def test_generate_rotation_uses_next_key_after_models(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEYS", "rotation-key-one,rotation-key-two")
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "false")
+    service = GeminiService()
+    first_client = MagicMock()
+    second_client = MagicMock()
+    error_429 = errors.APIError(
+        429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}}
+    )
+    response = MagicMock()
+    first_client.models.generate_content.side_effect = [error_429, error_429]
+    second_client.models.generate_content.return_value = response
+
+    with patch(
+        "backend.gemini_service.genai.Client",
+        side_effect=[first_client, second_client],
+    ) as client_factory:
+        result = service._generate_with_rotation(["hello"])
+
+    assert result is response
+    assert first_client.models.generate_content.call_count == 2
+    assert first_client.models.generate_content.call_args_list[0].kwargs["model"] == "gemini-3.5-flash-lite"
+    assert first_client.models.generate_content.call_args_list[1].kwargs["model"] == "gemini-3.8-flash"
+    assert second_client.models.generate_content.call_count == 1
+    assert second_client.models.generate_content.call_args.kwargs["model"] == "gemini-3.5-flash-lite"
+    assert [call.kwargs["api_key"] for call in client_factory.call_args_list] == [
+        "rotation-key-one",
+        "rotation-key-two",
+    ]
+
+
+def test_generate_speech_sindhi_uses_gemini_first(monkeypatch):
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
     service = GeminiService(
         api_key="test-key",
         tts_models=["gemini-2.5-flash-preview-tts", "gemini-3.1-flash-tts"],
@@ -193,7 +291,49 @@ def test_generate_speech_urdu_defaults_to_edge_tts_zero_gemini_quota(monkeypatch
     assert mock_client.models.generate_content.call_count == 0
 
 
+def test_edge_tts_normalizes_sindhi_and_uses_voice_fallbacks(monkeypatch, caplog):
+    import sys
+    from types import SimpleNamespace
+
+    from backend import gemini_service
+
+    source_text = "مهرباني ڪري پنهنجو سنڌ ڊوميسائل فارم ڀريو"
+    attempts: list[tuple[str, str]] = []
+
+    class FakeCommunicate:
+        def __init__(self, text: str, voice: str):
+            attempts.append((text, voice))
+            self.voice = voice
+
+        async def stream(self):
+            if self.voice != "hi-IN-SwaraNeural":
+                raise RuntimeError(f"{self.voice} stream failed")
+            yield {"type": "audio", "data": b"fake-neural-audio"}
+
+    monkeypatch.setitem(
+        sys.modules,
+        "edge_tts",
+        SimpleNamespace(Communicate=FakeCommunicate),
+    )
+
+    result = asyncio.run(gemini_service._async_edge_tts(source_text, "sindhi"))
+
+    assert result == (b"fake-neural-audio", "audio/mpeg")
+    assert [voice for _, voice in attempts] == [
+        "ur-PK-UzmaNeural",
+        "ur-PK-AsadNeural",
+        "ur-IN-GulNeural",
+        "hi-IN-SwaraNeural",
+    ]
+    assert {text for text, _ in attempts} == {
+        "مهرباني کري پنهنجو سندھ ڈوميسائل فارم بھريو"
+    }
+    assert source_text == "مهرباني ڪري پنهنجو سنڌ ڊوميسائل فارم ڀريو"
+    assert "RuntimeError('ur-PK-UzmaNeural stream failed')" in caplog.text
+
+
 def test_generate_speech_sindhi_falls_back_to_edge_tts_on_429(monkeypatch):
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
     service = GeminiService(
         api_key="test-key",
         tts_models=["gemini-2.5-flash-preview-tts", "gemini-3.1-flash-tts"],
@@ -437,6 +577,7 @@ def test_gemini_service_synthesize_google_cloud_tts_method(monkeypatch):
 
 
 def test_generate_speech_sindhi_falls_back_to_cloud_tts_and_stores_in_sqlite(monkeypatch, tmp_path):
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
     from backend import database
     db_file = tmp_path / "test_cloud_tts.db"
     database.init_db(db_file)
@@ -484,6 +625,7 @@ def test_generate_speech_sindhi_falls_back_to_cloud_tts_and_stores_in_sqlite(mon
 
 
 def test_circuit_breaker_skips_exhausted_gemini_tts_models(monkeypatch):
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
     service = GeminiService(
         api_key="test-key",
         tts_models=["gemini-2.5-flash-preview-tts", "gemini-3.1-flash-tts"],
@@ -512,6 +654,7 @@ def test_circuit_breaker_skips_exhausted_gemini_tts_models(monkeypatch):
 
 
 def test_circuit_breaker_trips_on_gemini_429_and_skips_next_call(monkeypatch):
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
     service = GeminiService(
         api_key="test-key",
         tts_models=["gemini-2.5-flash-preview-tts", "gemini-3.1-flash-tts"],
@@ -542,8 +685,9 @@ def test_circuit_breaker_trips_on_gemini_429_and_skips_next_call(monkeypatch):
     assert mock_client.models.generate_content.call_count == 2  # Still 2, no new calls made
 
 
-def test_gemini_service_vertexai_init_without_api_key():
+def test_gemini_service_vertexai_init_without_api_key(monkeypatch):
     """Verify Vertex AI initializes genai.Client with vertexai=True, project, global location and NO api_key."""
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
     mock_genai_client = MagicMock()
     with patch("google.genai.Client", return_value=mock_genai_client) as mock_cls:
         service = GeminiService(
@@ -555,13 +699,7 @@ def test_gemini_service_vertexai_init_without_api_key():
         assert service.location == "global"
         assert service.api_key == ""
         # Primary multimodal model and fallback chain
-        assert service.models[0] == "gemini-3.8-flash"
-        assert service.models[:4] == [
-            "gemini-3.8-flash",
-            "gemini-3.5-flash-lite",
-            "gemini-3.5-flash",
-            "gemini-2.5-flash-lite",
-        ]
+        assert service.models == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
         # Primary Sindhi TTS models
         assert service.tts_models[:3] == [
             "gemini-3.8-flash-tts",
@@ -586,7 +724,7 @@ def test_gemini_service_ai_studio_missing_api_key_raises_error():
     service = GeminiService(vertexai=False, api_key="")
     with pytest.raises(RuntimeError) as exc_info:
         service._get_client()
-    assert "GEMINI_API_KEY is not configured" in str(exc_info.value)
+    assert "GEMINI_API_KEYS or GEMINI_API_KEY is not configured" in str(exc_info.value)
     assert "GOOGLE_GENAI_USE_VERTEXAI" in str(exc_info.value)
 
 
@@ -597,7 +735,7 @@ def test_gemini_service_ai_studio_client_uses_api_key_only():
         assert service._get_client() is mock_client
 
     client_factory.assert_called_once_with(api_key="test-api-key")
-    assert service.models[:2] == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+    assert service.models == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 
 
 def test_short_audio_and_mime_normalization():
@@ -637,8 +775,9 @@ def test_short_audio_and_mime_normalization():
     service._generate_with_fallback.assert_not_called()
 
 
-def test_gemini_service_vertexai_voice_turn_uses_fast_model_and_zero_thinking():
-    """Verify that Vertex AI uses gemini-3.5-flash-lite with zero thinking budget for fast voice turns."""
+def test_gemini_service_vertexai_voice_turn_uses_active_model_without_thinking_config(monkeypatch):
+    """Verify voice turns use the active model pair without unsupported thinking config."""
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
     service = GeminiService(
         vertexai=True,
         project="test-proj",
@@ -670,11 +809,12 @@ def test_gemini_service_vertexai_voice_turn_uses_fast_model_and_zero_thinking():
     call_kwargs = mock_client.models.generate_content.call_args.kwargs
     assert call_kwargs["model"] == "gemini-3.5-flash-lite"
     config = call_kwargs["config"]
-    assert config.thinking_config.thinking_budget == 0
+    assert config.thinking_config is None
 
 
 def test_gemini_service_vertexai_sindhi_speech_and_sqlite_cache(monkeypatch, tmp_path):
     """Verify Sindhi TTS calls gemini-3.8-flash-tts on Vertex AI and caches in SQLite."""
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
     from backend import database
     db_file = tmp_path / "test_vertex_tts.db"
     database.init_db(db_file)
@@ -781,6 +921,8 @@ def test_build_discover_form_request_contains_routing_rules():
     assert "بينظير ڪفالت" in system_instruction
     assert "صحت سهولت" in system_instruction
     assert "ٻوڏ امداد" in system_instruction
+    assert config.thinking_config is None
+    assert models == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 
 
 def test_setup_google_credentials_writes_file_and_sets_env(monkeypatch, tmp_path):
@@ -851,6 +993,7 @@ def test_gemini_service_vertexai_with_credentials_json(monkeypatch, tmp_path):
     from backend.config import setup_google_credentials
     from backend.gemini_service import reset_client_singletons
 
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
     reset_client_singletons()
     target_key = "/tmp/gcp-key.json"
     fake_creds = json.dumps({
@@ -944,4 +1087,68 @@ def test_vercel_database_uses_tmp_path(monkeypatch, tmp_path):
             )
         }
     assert {"sessions", "tts_cache"} <= tables
+
+
+def test_synthesize_literacy_bridge_tts_success(monkeypatch):
+    """Verify Literacy Bridge TTS issues correct HTTP request and returns audio bytes."""
+    from backend import gemini_service
+    import httpx
+
+    fake_mp3 = b"ID3_LITERACY_BRIDGE_AUDIO"
+
+    class FakeResponse:
+        status_code = 200
+        headers = {"content-type": "audio/mpeg"}
+        content = fake_mp3
+
+        def raise_for_status(self):
+            pass
+
+    def mock_post(url, json=None, headers=None, timeout=None):
+        assert url == "https://api.literacybridge.org/v1/tts"
+        assert json["text"] == "سلام"
+        assert json["language"] == "sindhi"
+        assert headers["Authorization"] == "Bearer test-lb-key"
+        return FakeResponse()
+
+    monkeypatch.setattr(httpx.Client, "post", lambda self, url, **kwargs: mock_post(url, **kwargs))
+
+    audio_bytes, mime = gemini_service.synthesize_literacy_bridge_tts(
+        text="سلام",
+        language="sindhi",
+        tts_url="https://api.literacybridge.org/v1/tts",
+        api_key="test-lb-key",
+    )
+    assert audio_bytes == fake_mp3
+    assert mime == "audio/mpeg"
+
+
+def test_generate_speech_prioritizes_literacy_bridge(monkeypatch):
+    """Verify GeminiService.generate_speech calls Literacy Bridge TTS first when configured."""
+    from backend import gemini_service
+
+    monkeypatch.setenv("LITERACY_BRIDGE_TTS_URL", "https://api.literacybridge.org/v1/tts")
+    monkeypatch.setenv("LITERACY_BRIDGE_API_KEY", "lb-secret-key")
+
+    service = gemini_service.GeminiService(
+        api_key="test-key",
+        tts_models=["gemini-2.5-flash-preview-tts"],
+    )
+
+    called = {}
+
+    def mock_lb(text, language="urdu", voice_name="default", **kwargs):
+        called["lb"] = (text, language, kwargs)
+        return (b"ID3_LB_AUDIO", "audio/mpeg")
+
+    monkeypatch.setattr(gemini_service, "synthesize_literacy_bridge_tts", mock_lb)
+
+    res = service.generate_speech(text="خوش آمدید", language="urdu")
+    assert res == (b"ID3_LB_AUDIO", "audio/mpeg")
+    assert called["lb"][0] == "خوش آمدید"
+    assert called["lb"][1] == "urdu"
+    assert called["lb"][2].get("tts_url") == "https://api.literacybridge.org/v1/tts"
+    assert called["lb"][2].get("api_key") == "lb-secret-key"
+
+
 

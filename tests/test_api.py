@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 import pytest
 from fastapi.testclient import TestClient
+from google.genai import errors
 
 from backend.main import app, get_db_path, get_gemini_service
 from backend.database import init_db
@@ -266,6 +267,37 @@ def test_discover_form_endpoint_matched_prototype(client: TestClient, mock_gemin
     assert len(data["fields"]) >= 4
     assert "official_fee" in data
     assert data["audio_base64"] is None
+
+
+@pytest.mark.parametrize(
+    ("language", "status_code", "provider_status", "message_fragment"),
+    [
+        ("urdu", 503, "UNAVAILABLE", "اس وقت سروس"),
+        ("sindhi", 429, "RESOURCE_EXHAUSTED", "هن وقت سروس"),
+    ],
+)
+def test_discover_form_maps_upstream_retry_errors(
+    client: TestClient,
+    mock_gemini: MagicMock,
+    language: str,
+    status_code: int,
+    provider_status: str,
+    message_fragment: str,
+):
+    async def fail_discovery(*args, **kwargs):
+        raise errors.APIError(
+            status_code,
+            {"error": {"code": status_code, "status": provider_status}},
+        )
+
+    mock_gemini.adiscover_form = fail_discovery
+    response = client.post(
+        "/api/discover-form",
+        data={"user_text": "open domicile form", "language": language},
+    )
+
+    assert response.status_code == status_code
+    assert message_fragment in response.json()["detail"]
 
 
 def test_discover_form_endpoint_dynamic_form(client: TestClient, mock_gemini: MagicMock):
@@ -576,4 +608,38 @@ def test_frontend_audio_discovery_playback_and_highlight():
     # 4. CSS contains .highlight styling for listen buttons
     assert ".home-listen-btn.highlight" in styles_css
     assert ".voice-toggle-btn.highlight" in styles_css
+
+
+def test_speak_endpoint_echoes_sequence_and_form_id(client: TestClient, mock_gemini: MagicMock):
+    """Verify /api/speak echoes request_seq, form_id, and session_id for race-condition prevention."""
+    mock_gemini.generate_speech.return_value = (b"AUDIO_DATA", "audio/mpeg")
+    resp = client.post(
+        "/api/speak",
+        json={
+            "text": "ٽيسٽ آواز",
+            "language": "sindhi",
+            "request_seq": 42,
+            "form_id": "sindh-domicile-prc",
+            "session_id": "sess-abc-123",
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["success"] is True
+    assert data["request_seq"] == 42
+    assert data["form_id"] == "sindh-domicile-prc"
+    assert data["session_id"] == "sess-abc-123"
+
+
+def test_frontend_stale_audio_and_form_session_seq():
+    """Verify frontend tracks monotonic requestSeq, formSessionSeq, and currentFormId to drop stale audio."""
+    app_js_path = Path(__file__).resolve().parent.parent / "frontend" / "app.js"
+    app_js = app_js_path.read_text(encoding="utf-8")
+
+    assert "formSessionSeq: 0" in app_js
+    assert "requestSeq: 0" in app_js
+    assert "currentFormId: null" in app_js
+    assert "currentSeq !== state.requestSeq" in app_js
+    assert "currentForm !== state.currentFormId" in app_js
+
 
