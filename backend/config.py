@@ -156,7 +156,7 @@ GEMINI_TTS_MODELS: list[str] = list(
 )
 
 # TTS provider control: on Vertex AI, native Gemini TTS is re-enabled (no 10 RPD Free Tier cap)
-_default_use_gemini_tts = "true" if GOOGLE_GENAI_USE_VERTEXAI else "false"
+_default_use_gemini_tts = "true"
 USE_GEMINI_TTS: bool = os.getenv(
     "USE_GEMINI_TTS", _default_use_gemini_tts
 ).strip().lower() in ("true", "1", "yes")
