@@ -153,6 +153,7 @@ def reset_client_singletons() -> None:
     """Clear cached genai.Client singletons."""
     _CLIENT_INSTANCES.clear()
 
+
 # Circuit breaker for exhausted Gemini TTS models: model_name -> timestamp of 429 exhaustion
 _TTS_CIRCUIT_BREAKER: dict[str, float] = {}
 _TTS_CIRCUIT_BREAKER_TTL = 900.0  # 15 minutes cooldown before re-testing an exhausted model
@@ -182,6 +183,7 @@ def trip_tts_circuit_breaker(model_name: str) -> None:
 def reset_tts_circuit_breaker() -> None:
     """Clear all tripped circuit breakers."""
     _TTS_CIRCUIT_BREAKER.clear()
+
 
 URDU_SCRIPT_INSTRUCTION = (
     "CRITICAL SCRIPT RULE (URDU): Every field ending in '_native' or '_ur' "
@@ -308,7 +310,6 @@ def synthesize_literacy_bridge_tts(
                 if "audio" in content_type:
                     mime = "audio/mpeg" if ("mpeg" in content_type or "mp3" in content_type) else "audio/wav"
                     return resp.content, mime
-                # Try parsing JSON with audio_base64 or audio
                 try:
                     data = resp.json()
                     b64_audio = data.get("audio_base64") or data.get("audio")
@@ -332,7 +333,7 @@ def synthesize_literacy_bridge_tts(
 
 
 async def _async_edge_tts(text: str, language: str) -> tuple[bytes, str] | None:
-    """Generate speech using the configured Edge Urdu voice with clean error catching and normalization."""
+    """Generate speech using Edge Urdu voices with clean error catching and normalization."""
     try:
         import edge_tts
         try:
@@ -347,7 +348,6 @@ async def _async_edge_tts(text: str, language: str) -> tuple[bytes, str] | None:
     synthesis_text = (
         _normalize_sindhi_for_urdu_tts(text) if clean_lang == "sindhi" else text
     )
-    # Strip zero-width and invisible directional markers that trip NoAudioReceived
     for zw in ("\u200b", "\u200c", "\u200d", "\ufeff", "\u200e", "\u200f"):
         synthesis_text = synthesis_text.replace(zw, "")
     synthesis_text = synthesis_text.strip()
@@ -358,7 +358,6 @@ async def _async_edge_tts(text: str, language: str) -> tuple[bytes, str] | None:
         "ur-PK-UzmaNeural",
         "ur-PK-AsadNeural",
         "ur-IN-GulNeural",
-        "hi-IN-SwaraNeural",
     ]
 
     for voice in voice_candidates:
@@ -402,21 +401,12 @@ def synthesize_google_cloud_tts(
     text: str,
     language: str = "sindhi",
 ) -> tuple[bytes, str] | None:
-    """Call Google Cloud Text-to-Speech using API key or Application Default Credentials.
-
-    Authenticates via client_options={"api_key": api_key} or direct HTTP call to
-    https://texttospeech.googleapis.com/v1/text:synthesize?key={api_key}.
-    In Vertex AI mode with ADC, initializes TextToSpeechClient without api_key.
-    For Sindhi, tries 'sd-IN' first, falling back to 'ur-IN' and 'hi-IN'.
-    For Urdu, tries 'ur-IN', 'ur-PK', and 'hi-IN'.
-    Returns (mp3_bytes, 'audio/mpeg') on success, or None on failure.
-    """
+    """Call Google Cloud Text-to-Speech using API key or Application Default Credentials."""
     clean_text = (text or "").strip()
     clean_key = (api_key or "").strip()
     if not clean_text:
         return None
 
-    # Ensure credentials file is written if GOOGLE_CREDENTIALS_JSON is set
     setup_google_credentials()
 
     if not clean_key and not GOOGLE_GENAI_USE_VERTEXAI:
@@ -424,11 +414,10 @@ def synthesize_google_cloud_tts(
 
     clean_lang = (language or "sindhi").strip().lower()
     if clean_lang == "sindhi":
-        voice_candidates = ["sd-IN", "ur-IN", "hi-IN"]
+        voice_candidates = ["sd-IN", "ur-IN"]
     else:
-        voice_candidates = ["ur-IN", "ur-PK", "hi-IN"]
+        voice_candidates = ["ur-IN", "ur-PK"]
 
-    # 1. Attempt google-cloud-texttospeech client if installed
     try:
         from google.cloud import texttospeech
         if clean_key:
@@ -462,7 +451,6 @@ def synthesize_google_cloud_tts(
     if not clean_key:
         return None
 
-    # 2. Direct HTTP call via httpx or urllib to https://texttospeech.googleapis.com/v1/text:synthesize?key={clean_key}
     url = f"https://texttospeech.googleapis.com/v1/text:synthesize?key={clean_key}"
     for lang_code in voice_candidates:
         payload = {
@@ -475,7 +463,6 @@ def synthesize_google_cloud_tts(
             "X-Goog-Api-Key": clean_key,
         }
 
-        # Try httpx first
         try:
             import httpx
             with httpx.Client(timeout=8.0) as http_client:
@@ -502,7 +489,6 @@ def synthesize_google_cloud_tts(
                         resp.text[:120],
                     )
         except ImportError:
-            # Fallback to urllib.request if httpx is missing
             try:
                 import urllib.request
                 req_data = json.dumps(payload).encode("utf-8")
@@ -947,7 +933,6 @@ class GeminiService:
         )
         self.vertexai = vertex_mode_enabled and bool(vertexai is not False)
 
-        # Ensure credentials file is written if GOOGLE_CREDENTIALS_JSON is set
         setup_google_credentials()
 
         default_loc = "global" if self.vertexai else "us-central1"
@@ -974,7 +959,6 @@ class GeminiService:
         default_chain = [default_primary, *GEMINI_FALLBACK_MODELS]
 
         primary = model or default_primary
-
         fallbacks = fallback_models if fallback_models is not None else GEMINI_FALLBACK_MODELS
 
         self.models: list[str] = list(
@@ -1005,7 +989,6 @@ class GeminiService:
         if self._client is not None and (self.vertexai or selected_key == self.api_key):
             return self._client
 
-        # Ensure credentials file is written and env var set before initializing genai.Client
         setup_google_credentials()
         if not self.project and os.getenv("GOOGLE_CLOUD_PROJECT"):
             self.project = os.getenv("GOOGLE_CLOUD_PROJECT", "").strip()
@@ -1023,7 +1006,6 @@ class GeminiService:
                 client_kwargs["project"] = self.project
             if self.location:
                 client_kwargs["location"] = self.location
-            # Do NOT pass api_key when vertexai=True
             client = genai.Client(**client_kwargs)
         else:
             if not selected_key:
@@ -1202,20 +1184,7 @@ class GeminiService:
         language: str = "urdu",
         voice_name: str = "Aoede",
     ) -> tuple[bytes, str]:
-        """Generate spoken audio in Urdu or Sindhi with language-smart routing and persistent caching.
-
-        Routing:
-        - Sindhi: Gemini native TTS first (gemini-3.8-flash-tts, gemini-3.8-flash-lite-tts, gemini-2.5-flash-tts)
-          with authentic Sindhi pronunciation instructions. If tripped by circuit breaker or failed,
-          falls back to Google Cloud Text-to-Speech (sd-IN -> ur-IN -> hi-IN) using GEMINI_API_KEY directly,
-          and finally to edge-tts.
-        - Urdu: edge-tts (ur-PK-UzmaNeural) first for natural Urdu speech with zero Gemini TTS quota usage.
-          Falls back to Google Cloud TTS, then to Gemini TTS only if edge-tts fails.
-        - Circuit Breaker: Tripped on 429 RESOURCE_EXHAUSTED so exhausted gemini-*-tts models are skipped
-          immediately on subsequent calls without looping.
-        - Persistent SQLite (tts_cache table in app.db) and in-memory cache prevent re-synthesizing
-          identical text, saving latency and quota.
-        """
+        """Generate spoken audio in Urdu or Sindhi with language-smart routing and persistent caching."""
         cleaned_text = (text or "").strip()
         if not cleaned_text:
             return (b"", "audio/wav")
@@ -1223,11 +1192,9 @@ class GeminiService:
         clean_lang = (language or "urdu").strip().lower()
         cache_key = f"{clean_lang}:{cleaned_text}"
 
-        # 1. In-memory cache check
         if cache_key in _IN_MEMORY_AUDIO_CACHE:
             return _IN_MEMORY_AUDIO_CACHE[cache_key]
 
-        # 2. SQLite persistent cache check (tts_cache table)
         try:
             cached_db = database.get_cached_audio(clean_lang, cleaned_text)
             if cached_db:
@@ -1257,111 +1224,84 @@ class GeminiService:
             except Exception as exc:
                 logger.debug("Literacy Bridge TTS call failed: %s", exc)
 
-        if not audio_bytes and not self.vertexai:
-            edge_res = generate_edge_tts_backup(cleaned_text, language=clean_lang)
-            if edge_res:
-                audio_bytes, audio_mime = edge_res
-        elif not audio_bytes and clean_lang == "sindhi":
-            # --- SINDHI ROUTING: Gemini native TTS first for authentic Sindhi speech ---
-            # Prioritize active 2026 Vertex AI TTS models: gemini-3.8-flash-tts, gemini-3.8-flash-lite-tts, gemini-2.5-flash-tts
-            sindhi_models: list[str] = []
-            vertex_tts_candidates = [
-                "gemini-3.8-flash-tts",
-                "gemini-3.8-flash-lite-tts",
-                "gemini-2.5-flash-tts",
-            ]
-            for candidate in vertex_tts_candidates:
-                if candidate in self.tts_models and candidate not in sindhi_models:
-                    sindhi_models.append(candidate)
-            for candidate in self.tts_models:
-                if candidate not in sindhi_models:
-                    sindhi_models.append(candidate)
-            if not sindhi_models:
-                sindhi_models = list(vertex_tts_candidates)
+        if not audio_bytes and clean_lang == "sindhi":
+            # 1. Google Cloud TTS first (sd-IN -> ur-IN) using API key or ADC
+            cloud_res = self.synthesize_google_cloud_tts(cleaned_text, language="sindhi")
+            if cloud_res:
+                audio_bytes, audio_mime = cloud_res
 
-            # Filter out models that are currently tripped by the circuit breaker (e.g. 429 quota exhaustion)
-            available_sindhi_models = [m for m in sindhi_models if not is_tts_model_exhausted(m)]
+            # 2. Gemini native TTS next for authentic Sindhi speech
+            if not audio_bytes:
+                sindhi_models: list[str] = []
+                tts_candidates = [
+                    "gemini-3.8-flash-tts",
+                    "gemini-3.8-flash-lite-tts",
+                    "gemini-2.5-flash-tts",
+                ]
+                for candidate in [*tts_candidates, *self.tts_models]:
+                    if candidate not in sindhi_models and not is_tts_model_exhausted(candidate):
+                        sindhi_models.append(candidate)
 
-            client = None
-            if available_sindhi_models:
-                try:
-                    client = self._get_client()
-                except Exception as exc:
-                    logger.warning("Gemini client unavailable for Sindhi TTS (%s).", exc)
-            else:
-                logger.info("Circuit breaker active: all Gemini TTS models exhausted for Sindhi, skipping Gemini TTS.")
-
-            if client is not None and available_sindhi_models:
-                prompt = (
-                    "Read the following text aloud in natural, authentic spoken Sindhi (سنڌي رسم الخط) "
-                    "with clear, warm, natural Sindhi pronunciation. Speak with natural human cadence. "
-                    "Do not add any introduction, greeting, or extra commentary:\n\n"
-                    f"{cleaned_text}"
-                )
-                speech_config = types.SpeechConfig(
-                    voice_config=types.VoiceConfig(
-                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
-                    )
-                )
-
-                for model_name in available_sindhi_models:
+                if sindhi_models:
                     try:
-                        resp = client.models.generate_content(
-                            model=model_name,
-                            contents=[prompt],
-                            config=types.GenerateContentConfig(
-                                response_modalities=["AUDIO"],
-                                speech_config=speech_config,
-                            ),
+                        client = self._get_client()
+                        prompt = (
+                            "Read the following text aloud in natural, authentic spoken Sindhi (سنڌي رسم الخط) "
+                            "with clear, warm Sindhi pronunciation. Speak with natural human cadence. "
+                            "Do not add any introduction, greeting, or extra commentary:\n\n"
+                            f"{cleaned_text}"
                         )
-                        for cand in getattr(resp, "candidates", []) or []:
-                            content = getattr(cand, "content", None)
-                            parts = getattr(content, "parts", []) or []
-                            for part in parts:
-                                inline = getattr(part, "inline_data", None)
-                                if inline and getattr(inline, "data", None):
-                                    raw_bytes = inline.data
-                                    wav_bytes = pcm_to_riff_wav(raw_bytes, channels=1, sample_width=2, frame_rate=24000)
-                                    audio_bytes = wav_bytes
-                                    audio_mime = "audio/wav"
+                        speech_config = types.SpeechConfig(
+                            voice_config=types.VoiceConfig(
+                                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
+                            )
+                        )
+                        for model_name in sindhi_models:
+                            try:
+                                resp = client.models.generate_content(
+                                    model=model_name,
+                                    contents=[prompt],
+                                    config=types.GenerateContentConfig(
+                                        response_modalities=["AUDIO"],
+                                        speech_config=speech_config,
+                                    ),
+                                )
+                                for cand in getattr(resp, "candidates", []) or []:
+                                    for part in getattr(getattr(cand, "content", None), "parts", []) or []:
+                                        inline = getattr(part, "inline_data", None)
+                                        if inline and getattr(inline, "data", None):
+                                            audio_bytes = pcm_to_riff_wav(
+                                                inline.data, channels=1, sample_width=2, frame_rate=24000
+                                            )
+                                            audio_mime = "audio/wav"
+                                            break
+                                    if audio_bytes:
+                                        break
+                                if audio_bytes:
                                     break
-                            if audio_bytes:
-                                break
-                        if audio_bytes:
-                            break
+                            except Exception as exc:
+                                if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc).upper():
+                                    trip_tts_circuit_breaker(model_name)
+                                logger.warning("Gemini Sindhi TTS model %s failed: %s", model_name, exc)
                     except Exception as exc:
-                        err_str = str(exc)
-                        if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str.upper():
-                            trip_tts_circuit_breaker(model_name)
-                        logger.warning("Gemini Sindhi TTS model %s failed: %s", model_name, exc)
-                        continue
+                        logger.warning("Gemini client unavailable for Sindhi TTS: %s", exc)
 
-            # Fall back to Google Cloud TTS (sd-IN -> ur-IN -> hi-IN) if Gemini native TTS failed or was circuit-broken
+            # 3. Last-resort edge-tts backup
             if not audio_bytes:
-                logger.info("Engaging Google Cloud TTS fallback for Sindhi audio.")
-                cloud_res = self.synthesize_google_cloud_tts(cleaned_text, language="sindhi")
-                if cloud_res:
-                    audio_bytes, audio_mime = cloud_res
-
-            # Fall back to edge-tts only if both Gemini native TTS and Google Cloud TTS failed
-            if not audio_bytes:
-                logger.info("Engaging edge-tts fallback for Sindhi audio.")
-                backup_res = generate_edge_tts_backup(cleaned_text, language="sindhi")
-                if backup_res:
-                    audio_bytes, audio_mime = backup_res
+                edge_res = generate_edge_tts_backup(cleaned_text, language="sindhi")
+                if edge_res:
+                    audio_bytes, audio_mime = edge_res
 
         elif not audio_bytes:
-            # --- URDU (AND OTHER) ROUTING: edge-tts (ur-PK-UzmaNeural) first to save Gemini quota ---
+            # --- URDU / OTHER ROUTING ---
             edge_res = generate_edge_tts_backup(cleaned_text, language=clean_lang)
             if edge_res:
                 audio_bytes, audio_mime = edge_res
             else:
-                logger.info("Edge-tts unavailable for %s; attempting Google Cloud TTS fallback.", clean_lang)
                 cloud_res = self.synthesize_google_cloud_tts(cleaned_text, language=clean_lang)
                 if cloud_res:
                     audio_bytes, audio_mime = cloud_res
                 else:
-                    logger.info("Google Cloud TTS unavailable for %s; attempting Gemini TTS fallback.", clean_lang)
                     available_tts_models = [m for m in self.tts_models if not is_tts_model_exhausted(m)]
                     client = None
                     if available_tts_models:
@@ -1393,14 +1333,12 @@ class GeminiService:
                                     ),
                                 )
                                 for cand in getattr(resp, "candidates", []) or []:
-                                    content = getattr(cand, "content", None)
-                                    parts = getattr(content, "parts", []) or []
-                                    for part in parts:
+                                    for part in getattr(getattr(cand, "content", None), "parts", []) or []:
                                         inline = getattr(part, "inline_data", None)
                                         if inline and getattr(inline, "data", None):
-                                            raw_bytes = inline.data
-                                            wav_bytes = pcm_to_riff_wav(raw_bytes, channels=1, sample_width=2, frame_rate=24000)
-                                            audio_bytes = wav_bytes
+                                            audio_bytes = pcm_to_riff_wav(
+                                                inline.data, channels=1, sample_width=2, frame_rate=24000
+                                            )
                                             audio_mime = "audio/wav"
                                             break
                                     if audio_bytes:
@@ -1408,20 +1346,17 @@ class GeminiService:
                                 if audio_bytes:
                                     break
                             except Exception as exc:
-                                err_str = str(exc)
-                                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str.upper():
+                                if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc).upper():
                                     trip_tts_circuit_breaker(model_name)
                                 logger.warning("Gemini TTS fallback model %s failed: %s", model_name, exc)
                                 continue
 
-        # Ultimate fallback: minimal silent WAV so client playback never breaks
         if not audio_bytes:
             logger.error("All TTS engines failed for text: %s", cleaned_text[:40])
             audio_bytes = pcm_to_riff_wav(b"\x00\x00" * 2400, channels=1, sample_width=2, frame_rate=24000)
             audio_mime = "audio/wav"
 
         result = (audio_bytes, audio_mime)
-        # Store in caches
         _IN_MEMORY_AUDIO_CACHE[cache_key] = result
         try:
             database.set_cached_audio(clean_lang, cleaned_text, audio_bytes, audio_mime)
