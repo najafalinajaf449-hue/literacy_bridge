@@ -27,6 +27,9 @@ def _utc_now() -> str:
 
 def get_effective_db_path(db_path: Path | str | None = None) -> Path:
     """Use /tmp/app.db on Vercel or when the configured database path is read-only."""
+    if db_path is not None and str(db_path) == ":memory:":
+        return Path(db_path)
+
     if os.getenv("VERCEL") or not is_path_writable(BASE_DIR / "app.db"):
         return Path("/tmp/app.db")
 

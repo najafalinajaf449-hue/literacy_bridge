@@ -530,6 +530,20 @@
     audioPlayer.addEventListener("ended", updateVoiceButtonLabel);
   }
 
+  async function safeJsonParse(response) {
+    if (!response) return null;
+    try {
+      const contentType = (response.headers && response.headers.get("content-type")) || "";
+      if (contentType && !contentType.toLowerCase().includes("json")) {
+        return null;
+      }
+      const rawText = await response.text();
+      return rawText && rawText.trim() ? JSON.parse(rawText) : null;
+    } catch (_err) {
+      return null;
+    }
+  }
+
   async function speakText(text, lang) {
     const formId = arguments[2] !== undefined ? arguments[2] : null;
     const reqSeq = arguments[3] !== undefined ? arguments[3] : null;
@@ -566,7 +580,22 @@
         throw new Error(`TTS /api/speak request failed with status ${resp.status}`);
       }
 
-      const data = await resp.json();
+      const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+      let data = null;
+
+      if (contentType.includes("audio/") || contentType.includes("octet-stream")) {
+        const audioBlob = await resp.blob();
+        if (controller.signal.aborted) return;
+        if (currentSeq !== state.requestSeq || (currentForm !== null && currentForm !== state.currentFormId)) return;
+        const blobUrl = URL.createObjectURL(audioBlob);
+        state.lastAudioDataUrl = blobUrl;
+        audioPlayer.src = blobUrl;
+        audioPlayer.play().catch((err) => console.warn("Audio blob playback blocked:", err));
+        return;
+      } else {
+        data = await safeJsonParse(resp);
+      }
+
       if (controller.signal.aborted) return;
       if (state.isHomeListening || state.isListening) return;
 
@@ -644,13 +673,21 @@
       return;
     }
 
-    if (!state.lastNativeText) return;
+    const textToSpeak = state.lastNativeText ||
+      (state.currentSessionData && (
+        state.currentSessionData.first_prompt_native ||
+        state.currentSessionData.first_prompt_ur ||
+        state.currentSessionData.summary_native ||
+        state.currentSessionData.summary_ur
+      ));
+
+    if (!textToSpeak) return;
 
     try {
       if (voiceBtnLabel) voiceBtnLabel.textContent = "Loading...";
-      await speakText(state.lastNativeText, state.language || state.selectedLang);
+      await speakText(textToSpeak, state.language || state.selectedLang, state.currentFormId);
     } catch (_e) {
-      fallbackBrowserTTS(state.lastNativeText, state.lastEnText);
+      fallbackBrowserTTS(textToSpeak, state.lastEnText);
     }
   }
 
@@ -792,12 +829,8 @@
         showActiveFormView(data.form_data);
 
         const formSession = data.form_data;
-        const bubbleNative = (formSession.summary_native && formSession.first_prompt_native)
-          ? `${formSession.summary_native} ${formSession.first_prompt_native}`
-          : (formSession.first_prompt_native || formSession.first_prompt_ur || formSession.summary_native || formSession.summary_ur || replyText);
-        const bubbleEn = (formSession.summary_en && formSession.first_prompt_en)
-          ? `${formSession.summary_en} ${formSession.first_prompt_en}`
-          : (formSession.first_prompt_en || formSession.summary_en || data.reply_en);
+        const bubbleNative = formSession.first_prompt_native || formSession.first_prompt_ur || formSession.summary_native || formSession.summary_ur || replyText;
+        const bubbleEn = formSession.first_prompt_en || formSession.summary_en || data.reply_en;
 
         renderAssistantMessage(
           bubbleEn,
@@ -948,12 +981,8 @@
       hideUploadStatus();
       showActiveFormView(data);
 
-      const bubbleNative = (data.summary_native && data.first_prompt_native)
-        ? `${data.summary_native} ${data.first_prompt_native}`
-        : (data.first_prompt_native || data.first_prompt_ur || data.summary_native || data.summary_ur);
-      const bubbleEn = (data.summary_en && data.first_prompt_en)
-        ? `${data.summary_en} ${data.first_prompt_en}`
-        : (data.first_prompt_en || data.summary_en);
+      const bubbleNative = data.first_prompt_native || data.first_prompt_ur || data.summary_native || data.summary_ur;
+      const bubbleEn = data.first_prompt_en || data.summary_en;
 
       renderAssistantMessage(bubbleEn, bubbleNative, data.audio_base64, data.audio_mime_type, true);
     } catch (err) {
@@ -1067,12 +1096,8 @@
       hideUploadStatus();
       showActiveFormView(data);
 
-      const bubbleNative = (data.summary_native && data.first_prompt_native)
-        ? `${data.summary_native} ${data.first_prompt_native}`
-        : (data.first_prompt_native || data.first_prompt_ur || data.summary_native || data.summary_ur);
-      const bubbleEn = (data.summary_en && data.first_prompt_en)
-        ? `${data.summary_en} ${data.first_prompt_en}`
-        : (data.first_prompt_en || data.summary_en);
+      const bubbleNative = data.first_prompt_native || data.first_prompt_ur || data.summary_native || data.summary_ur;
+      const bubbleEn = data.first_prompt_en || data.summary_en;
 
       renderAssistantMessage(bubbleEn, bubbleNative, data.audio_base64, data.audio_mime_type, true);
     } catch (err) {

@@ -667,9 +667,14 @@ def test_circuit_breaker_trips_on_gemini_429_and_skips_next_call(monkeypatch):
 
     from backend import gemini_service
     monkeypatch.setattr(
-        gemini_service,
+        service,
         "synthesize_google_cloud_tts",
-        lambda api_key, text, language: (b"ID3fallback", "audio/mpeg"),
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        gemini_service,
+        "generate_edge_tts_backup",
+        lambda text, language: (b"ID3fallback", "audio/mpeg"),
     )
 
     # Call 1: Gemini models encounter 429 and trip circuit breaker
@@ -1149,6 +1154,40 @@ def test_generate_speech_prioritizes_literacy_bridge(monkeypatch):
     assert called["lb"][1] == "urdu"
     assert called["lb"][2].get("tts_url") == "https://api.literacybridge.org/v1/tts"
     assert called["lb"][2].get("api_key") == "lb-secret-key"
+
+
+def test_generate_speech_sindhi_truncates_long_intro_to_final_two_sentences(monkeypatch):
+    """Verify Sindhi TTS skips long introductory text (> 280 chars) and speaks only the final 2 sentences."""
+    from backend import gemini_service
+
+    service = gemini_service.GeminiService(api_key="test-key")
+
+    called_text = []
+
+    def mock_edge(text, language="sindhi"):
+        called_text.append(text)
+        return (b"ID3_AUDIO", "audio/mpeg")
+
+    monkeypatch.setattr(gemini_service, "generate_edge_tts_backup", mock_edge)
+    monkeypatch.setattr(service, "synthesize_google_cloud_tts", lambda *args, **kwargs: None)
+
+    # Long text with 4 sentences, length > 280 chars
+    long_sindhi_text = (
+        "هي هڪ انتهائي اهم سرڪاري فارم آهي جنهن ذريعي توهان پنهنجي سنڌ ڊوميسائل سرٽيفڪيٽ ۽ مستقل رهائشي سرٽيفڪيٽ (پي آر سي) لاءِ سولائي سان درخواست ڏئي سگهو ٿا. "
+        "مهرباني ڪري پنهنجا سمورا اصل دستاويز ۽ تعليمي سندون تيار رکو ۽ ڊپٽي ڪمشنر آفيس ۾ مقرر وقت تي جمع ڪرايو. "
+        "توهان جو پورو نالو ڇا آهي؟ "
+        "ڇا توهان وٽ قومي سڃاڻپ ڪارڊ موجود آهي؟"
+    )
+    assert len(long_sindhi_text) > 280
+
+    res = service.generate_speech(text=long_sindhi_text, language="sindhi")
+    assert res == (b"ID3_AUDIO", "audio/mpeg")
+    assert len(called_text) == 1
+    # Check that called text contains only the last 2 questions/sentences
+    assert "توهان جو پورو نالو ڇا آهي" in called_text[0]
+    assert "ڇا توهان وٽ قومي سڃاڻپ ڪارڊ موجود آهي" in called_text[0]
+    assert "هي هڪ سرڪاري فارم آهي" not in called_text[0]
+
 
 
 

@@ -358,6 +358,7 @@ async def _async_edge_tts(text: str, language: str) -> tuple[bytes, str] | None:
         "ur-PK-UzmaNeural",
         "ur-PK-AsadNeural",
         "ur-IN-GulNeural",
+        "hi-IN-SwaraNeural",
     ]
 
     for voice in voice_candidates:
@@ -1190,6 +1191,17 @@ class GeminiService:
             return (b"", "audio/wav")
 
         clean_lang = (language or "urdu").strip().lower()
+
+        # For Sindhi TTS, skip redundant intro and extract the final 2 sentences
+        # (splitting on ۔, !, ?, or .) to keep WAV payloads small, fast, and well under Vercel limits.
+        if clean_lang == "sindhi" and len(cleaned_text) > 280:
+            import re
+            sentences = [s.strip() for s in re.split(r'[۔!?؟.]', cleaned_text) if s.strip()]
+            if len(sentences) >= 2:
+                cleaned_text = f"{sentences[-2]}۔ {sentences[-1]}۔"
+            elif sentences:
+                cleaned_text = f"{sentences[-1]}۔"
+
         cache_key = f"{clean_lang}:{cleaned_text}"
 
         if cache_key in _IN_MEMORY_AUDIO_CACHE:
@@ -1232,15 +1244,14 @@ class GeminiService:
 
             # 2. Gemini native TTS next for authentic Sindhi speech
             if not audio_bytes:
-                sindhi_models: list[str] = []
-                tts_candidates = [
-                    "gemini-3.8-flash-tts",
-                    "gemini-3.8-flash-lite-tts",
-                    "gemini-2.5-flash-tts",
-                ]
-                for candidate in [*tts_candidates, *self.tts_models]:
-                    if candidate not in sindhi_models and not is_tts_model_exhausted(candidate):
-                        sindhi_models.append(candidate)
+                sindhi_models: list[str] = [m for m in self.tts_models if not is_tts_model_exhausted(m)]
+                if not sindhi_models and not any(is_tts_model_exhausted(m) for m in self.tts_models):
+                    tts_candidates = [
+                        "gemini-3.8-flash-tts",
+                        "gemini-3.8-flash-lite-tts",
+                        "gemini-2.5-flash-tts",
+                    ]
+                    sindhi_models = [m for m in tts_candidates if not is_tts_model_exhausted(m)]
 
                 if sindhi_models:
                     try:
