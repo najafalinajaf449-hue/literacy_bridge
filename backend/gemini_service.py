@@ -1219,9 +1219,13 @@ class GeminiService:
         audio_mime: str = "audio/mpeg"
 
         # 0. Prioritize Literacy Bridge dedicated credits TTS API if configured
-        lb_tts_url = os.getenv("LITERACY_BRIDGE_TTS_URL") or LITERACY_BRIDGE_TTS_URL
-        lb_api_key = os.getenv("LITERACY_BRIDGE_API_KEY") or LITERACY_BRIDGE_API_KEY
-        lb_api_url = os.getenv("LITERACY_BRIDGE_API_URL") or LITERACY_BRIDGE_API_URL
+        _invalid_vals = {'', 'none', 'null', 'false', 'undefined', '0'}
+        def _clean_env_val(val: str | None) -> str | None:
+            v = (val or '').strip()
+            return None if v.lower() in _invalid_vals else v
+        lb_tts_url = _clean_env_val(os.getenv("LITERACY_BRIDGE_TTS_URL") or LITERACY_BRIDGE_TTS_URL)
+        lb_api_key = _clean_env_val(os.getenv("LITERACY_BRIDGE_API_KEY") or LITERACY_BRIDGE_API_KEY)
+        lb_api_url = _clean_env_val(os.getenv("LITERACY_BRIDGE_API_URL") or LITERACY_BRIDGE_API_URL)
         if lb_tts_url or lb_api_key or lb_api_url:
             try:
                 lb_res = self.synthesize_literacy_bridge_tts(
@@ -1238,7 +1242,8 @@ class GeminiService:
 
         if not audio_bytes and clean_lang == "sindhi":
             # 1. Google Cloud TTS first (sd-IN -> ur-IN) using API key or ADC
-            cloud_res = self.synthesize_google_cloud_tts(cleaned_text, language="sindhi")
+            if os.getenv('GOOGLE_GENAI_USE_VERTEXAI', '').strip().lower() in ('true', '1', 'yes') or os.getenv('GOOGLE_APPLICATION_CREDENTIALS'):
+                cloud_res = self.synthesize_google_cloud_tts(cleaned_text, language="sindhi")
             if cloud_res:
                 audio_bytes, audio_mime = cloud_res
 
