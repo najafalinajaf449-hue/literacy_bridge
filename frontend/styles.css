@@ -114,7 +114,10 @@ body[data-language="sindhi"] .native-text,
 body[data-language="sindhi"] .proto-title,
 body[data-language="sindhi"] .proto-desc,
 body[data-language="sindhi"] .rules-summary-title,
-body[data-language="sindhi"] .large-native-question {
+body[data-language="sindhi"] .large-native-question,
+body[data-language="sindhi"] [dir="rtl"],
+body[data-language="sindhi"] .lang-native,
+body[data-language="sindhi"] .proto-agency {
   font-family: var(--sindhi-font);
 }
 
@@ -124,7 +127,10 @@ body[data-language="urdu"] .native-text,
 body[data-language="urdu"] .proto-title,
 body[data-language="urdu"] .proto-desc,
 body[data-language="urdu"] .rules-summary-title,
-body[data-language="urdu"] .large-native-question {
+body[data-language="urdu"] .large-native-question,
+body[data-language="urdu"] [dir="rtl"],
+body[data-language="urdu"] .lang-native,
+body[data-language="urdu"] .proto-agency {
   font-family: var(--urdu-font);
 }
 
