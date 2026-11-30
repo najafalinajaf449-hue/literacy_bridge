@@ -503,9 +503,23 @@
     stopAudioPlayback();
     if (!base64Audio) return;
 
-    const dataUrl = `data:${mimeType};base64,${base64Audio}`;
-    state.lastAudioDataUrl = dataUrl;
-    audioPlayer.src = dataUrl;
+    let audioUrl = `data:${mimeType};base64,${base64Audio}`;
+    try {
+      const binaryStr = atob(base64Audio);
+      const bytes = new Uint8Array(binaryStr.length);
+      for (let i = 0; i < binaryStr.length; i++) {
+        bytes[i] = binaryStr.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], { type: mimeType || "audio/mpeg" });
+      if (state.lastAudioDataUrl && state.lastAudioDataUrl.startsWith("blob:")) {
+        try { URL.revokeObjectURL(state.lastAudioDataUrl); } catch (_e) {}
+      }
+      audioUrl = URL.createObjectURL(blob);
+    } catch (decodeErr) {
+      console.warn("Base64 blob decode failed, falling back to data URI:", decodeErr);
+    }
+    state.lastAudioDataUrl = audioUrl;
+    audioPlayer.src = audioUrl;
     if (voiceToggleBtn) voiceToggleBtn.hidden = false;
 
     audioPlayer.play().then(() => {
