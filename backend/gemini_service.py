@@ -1242,6 +1242,7 @@ class GeminiService:
 
         if not audio_bytes and clean_lang == "sindhi":
             # 1. Google Cloud TTS first (sd-IN -> ur-IN) using API key or ADC
+            cloud_res = None
             if os.getenv('GOOGLE_GENAI_USE_VERTEXAI', '').strip().lower() in ('true', '1', 'yes') or os.getenv('GOOGLE_APPLICATION_CREDENTIALS'):
                 cloud_res = self.synthesize_google_cloud_tts(cleaned_text, language="sindhi")
             if cloud_res:
