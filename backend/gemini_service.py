@@ -1281,7 +1281,7 @@ class GeminiService:
                                     config=types.GenerateContentConfig(
                                         response_modalities=["AUDIO"],
                                         speech_config=speech_config,
-                                        http_options=types.HttpOptions(api_version="v1beta"),
+                                        http_options=types.HttpOptions(api_version="v1beta", timeout=15000),
                                     ),
                                 )
                                 for cand in getattr(resp, "candidates", []) or []:
@@ -1348,7 +1348,7 @@ class GeminiService:
                                     config=types.GenerateContentConfig(
                                         response_modalities=["AUDIO"],
                                         speech_config=speech_config,
-                                        http_options=types.HttpOptions(api_version="v1beta"),
+                                        http_options=types.HttpOptions(api_version="v1beta", timeout=15000),
                                     ),
                                 )
                                 for cand in getattr(resp, "candidates", []) or []:

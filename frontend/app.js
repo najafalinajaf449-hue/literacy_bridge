@@ -519,6 +519,10 @@
       console.warn("Base64 blob decode failed, falling back to data URI:", decodeErr);
     }
     state.lastAudioDataUrl = audioUrl;
+    if (state.lastNativeText) {
+      const activeLang = state.language || state.selectedLang || "urdu";
+      _clientAudioCache.set(`${activeLang}:${state.lastNativeText.trim()}`, audioUrl);
+    }
     audioPlayer.src = audioUrl;
     if (voiceToggleBtn) voiceToggleBtn.hidden = false;
 
@@ -562,12 +566,25 @@
   }
   const safeJsonParse = safeReadJson;
 
+  const _clientAudioCache = new Map();
+
   async function speakText(text, lang) {
     const formId = arguments[2] !== undefined ? arguments[2] : null;
     const reqSeq = arguments[3] !== undefined ? arguments[3] : null;
     if (!text) return;
     const targetLang = lang || state.language || state.selectedLang || "urdu";
     state.lastNativeText = text;
+
+    const clientCacheKey = `${targetLang}:${text.trim()}`;
+    if (_clientAudioCache.has(clientCacheKey)) {
+      const cachedUrl = _clientAudioCache.get(clientCacheKey);
+      stopAudioPlayback();
+      state.lastAudioDataUrl = cachedUrl;
+      audioPlayer.src = cachedUrl;
+      if (voiceToggleBtn) voiceToggleBtn.hidden = false;
+      audioPlayer.play().catch((err) => console.warn("Cached audio playback blocked:", err));
+      return;
+    }
 
     const currentForm = formId !== null ? formId : state.currentFormId;
     const currentSeq = reqSeq !== null ? reqSeq : ++state.requestSeq;
