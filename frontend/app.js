@@ -132,7 +132,7 @@
     urdu: {
       subtitle: "آواز کے ذریعے فارم اور کاغذات سمجھیں",
       homeHeroTitle: "آپ کو کون سا سرکاری فارم چاہیے؟",
-      welcomePrompt: "خوش آمدید! آپ کو کون سا سرکاری فارم چاہیے؟ مائیکروفون دبائیں اور کہیں، جیسے 'سندھ ڈومیسائل' یا 'بینظیر کفالت'۔",
+      welcomePrompt: "خوش آمدید! آپ کو کون سا سرکاری فارم چاہیے؟ نیچے سبز بٹن دبائیں اور بولیں، جیسے سندھ ڈومیسائل یا بینظیر کفالت۔",
       welcomePromptEn: "Welcome! What government form do you need? Tap the microphone and say e.g. \"Sindh Domicile\" or \"BISP Kafalat\".",
       homeListenLabel: "Listen / آواز سنیں",
       homeStopListenLabel: "Stop / آواز بند کریں",
