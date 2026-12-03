@@ -1311,64 +1311,60 @@ class GeminiService:
                     audio_bytes, audio_mime = edge_res
 
         elif not audio_bytes:
-            # --- URDU / OTHER ROUTING ---
-            edge_res = generate_edge_tts_backup(cleaned_text, language=clean_lang)
-            if edge_res:
-                audio_bytes, audio_mime = edge_res
-            else:
-                cloud_res = self.synthesize_google_cloud_tts(cleaned_text, language=clean_lang)
-                if cloud_res:
-                    audio_bytes, audio_mime = cloud_res
-                else:
-                    available_tts_models = [m for m in self.tts_models if not is_tts_model_exhausted(m)]
-                    client = None
-                    if available_tts_models:
-                        try:
-                            client = self._get_client()
-                        except Exception as exc:
-                            logger.warning("Gemini client unavailable for %s TTS fallback (%s).", clean_lang, exc)
+            # --- URDU / OTHER ROUTING (Gemini v1beta first, edge-tts fallback) ---
+            available_tts_models = [m for m in self.tts_models if not is_tts_model_exhausted(m)]
+            client = None
+            if available_tts_models:
+                try:
+                    client = self._get_client()
+                except Exception as exc:
+                    logger.warning("Gemini client unavailable for %s TTS (%s).", clean_lang, exc)
 
-                    if client is not None and available_tts_models:
-                        lang_name, lang_script, _ = get_language_instructions(clean_lang)
-                        prompt = (
-                            f"Read the following text aloud in natural, authentic spoken {lang_name} ({lang_script}). "
-                            f"Speak warmly, calmly, and clearly with natural human cadence. "
-                            f"Do not add any introduction, greeting, or extra commentary:\n\n{cleaned_text}"
+            if client is not None and available_tts_models:
+                lang_name, lang_script, _ = get_language_instructions(clean_lang)
+                prompt = (
+                    f"Read the following text aloud in natural, authentic spoken {lang_name} ({lang_script}). "
+                    f"Speak warmly, calmly, and clearly with natural human cadence. "
+                    f"Do not add any introduction, greeting, or extra commentary:\n\n{cleaned_text}"
+                )
+                speech_config = types.SpeechConfig(
+                    voice_config=types.VoiceConfig(
+                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
+                    )
+                )
+                for model_name in available_tts_models:
+                    try:
+                        resp = client.models.generate_content(
+                            model=model_name,
+                            contents=[prompt],
+                            config=types.GenerateContentConfig(
+                                response_modalities=["AUDIO"],
+                                speech_config=speech_config,
+                                http_options=types.HttpOptions(api_version="v1beta", timeout=15000),
+                            ),
                         )
-                        speech_config = types.SpeechConfig(
-                            voice_config=types.VoiceConfig(
-                                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
-                            )
-                        )
-                        for model_name in available_tts_models:
-                            try:
-                                resp = client.models.generate_content(
-                                    model=model_name,
-                                    contents=[prompt],
-                                    config=types.GenerateContentConfig(
-                                        response_modalities=["AUDIO"],
-                                        speech_config=speech_config,
-                                        http_options=types.HttpOptions(api_version="v1beta", timeout=15000),
-                                    ),
-                                )
-                                for cand in getattr(resp, "candidates", []) or []:
-                                    for part in getattr(getattr(cand, "content", None), "parts", []) or []:
-                                        inline = getattr(part, "inline_data", None)
-                                        if inline and getattr(inline, "data", None):
-                                            audio_bytes = pcm_to_riff_wav(
-                                                inline.data, channels=1, sample_width=2, frame_rate=24000
-                                            )
-                                            audio_mime = "audio/wav"
-                                            break
-                                    if audio_bytes:
-                                        break
-                                if audio_bytes:
+                        for cand in getattr(resp, "candidates", []) or []:
+                            for part in getattr(getattr(cand, "content", None), "parts", []) or []:
+                                inline = getattr(part, "inline_data", None)
+                                if inline and getattr(inline, "data", None):
+                                    audio_bytes = pcm_to_riff_wav(
+                                        inline.data, channels=1, sample_width=2, frame_rate=24000
+                                    )
+                                    audio_mime = "audio/wav"
                                     break
-                            except Exception as exc:
-                                if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc).upper():
-                                    trip_tts_circuit_breaker(model_name)
-                                logger.warning("Gemini TTS fallback model %s failed: %s", model_name, exc)
-                                continue
+                            if audio_bytes:
+                                break
+                        if audio_bytes:
+                            break
+                    except Exception as exc:
+                        if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc).upper():
+                            trip_tts_circuit_breaker(model_name)
+                        logger.warning("Gemini TTS model %s failed for %s: %s", model_name, clean_lang, exc)
+
+            if not audio_bytes:
+                edge_res = generate_edge_tts_backup(cleaned_text, language=clean_lang)
+                if edge_res:
+                    audio_bytes, audio_mime = edge_res
 
         if not audio_bytes:
             logger.error("All TTS engines failed for text: %s", cleaned_text[:40])
@@ -1500,6 +1496,7 @@ class GeminiService:
             f"Instead: set needs_clarification = true, leave field_updates empty (or only update definitely clear fields), and in reply_native/reply_en "
             f"politely ask the user in {lang_name} to repeat or clarify only that specific item.\n"
             f"4. When information is clearly provided, extract the confirmed value into field_updates with its exact field_key, confirm it warmly, and ask for the next missing field.\n"
+            f"5. LANGUAGE OF FILLED FORM VALUES: Always write every confirmed_value in field_updates in {lang_name} ({lang_script}) script — NEVER in English or Romanized text (for example, write names, cities, addresses, and text answers in {lang_name} script; keep standard digits 0-9 for CNIC numbers, phone numbers, and dates).\n"
             f"{script_instruction}"
         )
 
@@ -1542,7 +1539,7 @@ class GeminiService:
         parts.append(
             f"Update confirmed fields in field_updates (unless unclear/noisy, in which case set needs_clarification=true), "
             f"and guide the user to the next missing required field. "
-            f"Always write all '_native' and '_ur' fields in proper {lang_name} script ({lang_script}), never Romanized."
+            f"Always write all '_native', '_ur', and field_updates 'confirmed_value' entries in proper {lang_name} script ({lang_script}), never in English or Romanized text (keep digits 0-9 for numbers/CNIC/phone)."
         )
 
         config = types.GenerateContentConfig(
