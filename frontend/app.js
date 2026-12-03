@@ -359,7 +359,10 @@
     });
 
     if (state.currentSessionData) {
-      renderSession(state.currentSessionData);
+      state.currentSessionData.language = state.selectedLang;
+      if (activeFormView && !activeFormView.hidden) {
+        renderSession(state.currentSessionData);
+      }
     }
   }
 
@@ -385,10 +388,23 @@
     });
   }
 
+  function handleLangButtonClick(btn) {
+    if (!btn || !btn.dataset || !btn.dataset.lang) return;
+    applyLanguage(btn.dataset.lang);
+  }
+
   langBtns.forEach((btn) => {
-    btn.addEventListener("click", () => {
-      applyLanguage(btn.dataset.lang);
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      handleLangButtonClick(btn);
     });
+  });
+
+  document.addEventListener("click", (e) => {
+    const btn = e.target && e.target.closest ? e.target.closest("[data-lang]") : null;
+    if (btn) {
+      handleLangButtonClick(btn);
+    }
   });
 
   // Apply initial language & English settings
@@ -411,6 +427,7 @@
   function showHomeView() {
     state.formSessionSeq++;
     state.currentFormId = null;
+    state.currentSessionData = null;
     stopAudioPlayback();
     if (state.isListening) stopListeningUI();
     if (state.isHomeListening) stopHomeListeningUI();
@@ -1187,7 +1204,7 @@
     state.currentSessionData = session;
 
     if (session.language && session.language !== state.selectedLang) {
-      applyLanguage(session.language);
+      session.language = state.selectedLang;
     }
 
     // Enable interaction buttons
